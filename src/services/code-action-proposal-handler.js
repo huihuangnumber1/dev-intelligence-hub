@@ -1,10 +1,10 @@
+import { requirePort, positiveInteger, sameValue, nextAttemptAt, terminal, normalizeFailure, normalizeHandlerInput } from "./work-proposal-handler.js";
 import {
   codeJobIdForGrant,
   normalizeCodeJobGrant,
 } from "../domain/code-job-contract.js";
 import {
   isActiveCodeJobBrowserStatus,
-  normalizeCodeJobBrowserProjection,
 } from "../domain/code-job-browser-projection.js";
 import { normalizeConfirmationPlan } from "../domain/confirmation-contract.js";
 import {
@@ -12,22 +12,25 @@ import {
   createCodeActionProposalConfirmationPlan,
 } from "../domain/code-action-proposal-confirmation.js";
 import {
-  WORK_PROPOSAL_STATUSES,
   assertWorkProposalExactKeys,
   cloneWorkProposalValue,
-  isTerminalWorkProposalStatus,
-  normalizeBoundWorkProposal,
+  normalizeStoredWorkProposal,
   normalizeWorkProposalDigest,
   normalizeWorkProposalTimestamp,
-  safeWorkProposalInteger,
   workProposalDataEntries,
   workProposalError,
 } from "../domain/work-proposal-contract.js";
+import { normalizeCodeJobConfirmationResult } from "./code-job-confirmation-result.js";
 import { WorkProposalRunnerService } from "./work-proposal-runner.js";
 
-const FAILURE_CODE = /^[A-Z][A-Z0-9_]{0,127}$/;
 const REQUEST_ID = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{6,126}[A-Za-z0-9])$/;
 const MAX_POLL_INTERVAL_MS = 24 * 60 * 60 * 1_000;
+const VERIFICATION_FAILURE_SUMMARIES = Object.freeze({
+  CODE_JOB_VERIFICATION_FAILED: "本地验证未通过；请查看测试记录，尚不能认定为产品代码缺陷",
+  CODE_JOB_VERIFICATION_TIMEOUT: "本地验证超时；请检查测试耗时和执行环境",
+  CODE_JOB_VERIFICATION_ENVIRONMENT_UNAVAILABLE: "本地验证环境不可用；请检查执行器及依赖",
+  CODE_JOB_VERIFICATION_UNKNOWN: "本地验证结果无法判断；请查看执行记录",
+});
 const CONFIRMATION_STATUSES = new Set([
   "pending",
   "executing",
@@ -44,11 +47,6 @@ const AUTHORIZATION_ERROR_CODES = new Set([
   "INVALID_CODE_JOB_AUTHORITY",
   "WORK_INTENT_POLICY_DENIED",
 ]);
-const ACTIVE_PROPOSAL_STATUSES = new Set(
-  WORK_PROPOSAL_STATUSES.filter(
-    (status) => !isTerminalWorkProposalStatus(status),
-  ),
-);
 const REQUIRED_CONFIRMATION_KEYS = Object.freeze([
   "id",
   "kind",
@@ -73,6 +71,7 @@ const FACTORY_KEYS = new Set([
   "enabled",
   "runner",
   "confirmationProducer",
+  "automaticOwnPrRepair",
   "codeJobReader",
   "grantFactory",
   "clock",
@@ -96,43 +95,6 @@ function invalidJob(message = "代码任务结果无效") {
   return workProposalError("INVALID_CODE_JOB_RESULT", message);
 }
 
-function requirePort(value, methods, name) {
-  if (!value || methods.some((method) => typeof value[method] !== "function")) {
-    throw new TypeError(`${name} is invalid`);
-  }
-  return Object.fromEntries(
-    methods.map((method) => [method, value[method].bind(value)]),
-  );
-}
-
-function positiveInteger(value, name, maximum) {
-  if (!Number.isSafeInteger(value) || value < 1 || value > maximum) {
-    throw new TypeError(`${name} is invalid`);
-  }
-  return value;
-}
-
-function normalizeClock(clock) {
-  let value;
-  try {
-    value = clock();
-  } catch (cause) {
-    throw new TypeError("clock failed", { cause });
-  }
-  return normalizeWorkProposalTimestamp(value, new TypeError("clock is invalid"));
-}
-
-function sameValue(left, right) {
-  try {
-    return (
-      JSON.stringify(cloneWorkProposalValue(left)) ===
-      JSON.stringify(cloneWorkProposalValue(right))
-    );
-  } catch {
-    return false;
-  }
-}
-
 function boundedReference(
   value,
   error,
@@ -148,84 +110,6 @@ function boundedReference(
     throw error;
   }
   return value;
-}
-
-function normalizedStoredProposal(value, error) {
-  assertWorkProposalExactKeys(
-    value,
-    [
-      "proposalId",
-      "contentDigest",
-      "policyVersion",
-      "kind",
-      "requestedBy",
-      "source",
-      "binding",
-      "payload",
-    ],
-    error,
-  );
-  const proposal = normalizeBoundWorkProposal({
-    proposalId: value.proposalId,
-    policyVersion: value.policyVersion,
-    kind: value.kind,
-    requestedBy: value.requestedBy,
-    source: value.source,
-    binding: value.binding,
-    payload: value.payload,
-  });
-  if (
-    normalizeWorkProposalDigest(value.contentDigest, error) !==
-    proposal.contentDigest
-  ) {
-    throw error;
-  }
-  return proposal;
-}
-
-function normalizeHandlerInput(value) {
-  const error = invalidProposal();
-  assertWorkProposalExactKeys(
-    value,
-    ["proposal", "status", "attempt", "downstreamRef"],
-    error,
-  );
-  if (!ACTIVE_PROPOSAL_STATUSES.has(value.status)) throw error;
-  return {
-    proposal: normalizedStoredProposal(value.proposal, error),
-    status: value.status,
-    attempt: safeWorkProposalInteger(value.attempt, "attempt", {
-      minimum: 1,
-      error,
-    }),
-    downstreamRef:
-      value.downstreamRef === null
-        ? null
-        : boundedReference(value.downstreamRef, error),
-  };
-}
-
-function normalizeFailure(value, error) {
-  assertWorkProposalExactKeys(
-    value,
-    ["code", "outcome", "retryable", "at"],
-    error,
-  );
-  if (
-    typeof value.code !== "string" ||
-    !FAILURE_CODE.test(value.code) ||
-    !["absent", "unknown"].includes(value.outcome) ||
-    typeof value.retryable !== "boolean" ||
-    value.retryable !== (value.outcome === "absent")
-  ) {
-    throw error;
-  }
-  return {
-    code: value.code,
-    outcome: value.outcome,
-    retryable: value.retryable,
-    at: normalizeWorkProposalTimestamp(value.at, error),
-  };
 }
 
 function normalizeReceipt(value, error) {
@@ -393,6 +277,7 @@ function normalizeOwnedConfirmationItem(value, proposal, confirmationId) {
     repository: proposal.binding.repository,
     workspaceId: proposal.binding.workspaceId,
     inputBinding: proposal.binding.inputBinding,
+    ...(proposal.binding.issueCodeTarget === undefined ? {} : { issueCodeTarget: proposal.binding.issueCodeTarget }),
     ...(Object.hasOwn(proposal.binding, "executionSource")
       ? { executionSource: proposal.binding.executionSource }
       : {}),
@@ -410,25 +295,11 @@ function normalizeOwnedConfirmationItem(value, proposal, confirmationId) {
   return item;
 }
 
-function nextAttemptAt(clock, pollIntervalMs) {
-  return new Date(
-    Date.parse(normalizeClock(clock)) + pollIntervalMs,
-  ).toISOString();
-}
-
 function active(status, downstreamRef, clock, pollIntervalMs) {
   return {
     status,
     downstreamRef,
     nextAttemptAt: nextAttemptAt(clock, pollIntervalMs),
-  };
-}
-
-function terminal(status, summary, item, evidence = []) {
-  return {
-    status,
-    summary,
-    evidence: [`confirmation:${item.id}`, ...evidence],
   };
 }
 
@@ -448,50 +319,6 @@ function confirmationFailureTransition(item, clock, pollIntervalMs) {
   );
 }
 
-function normalizeCodeJobProjection(value, grant, receipt) {
-  const error = invalidJob();
-  const job = normalizeCodeJobBrowserProjection(value, error);
-  const expectedJobId = codeJobIdForGrant(grant);
-  const expected = {
-    requestedBy: grant.requestedBy,
-    subject: grant.subject,
-    ...(Object.hasOwn(grant, "inputBinding")
-      ? { inputBinding: grant.inputBinding }
-      : {}),
-    ...(Object.hasOwn(grant, "executionSource")
-      ? { executionSource: grant.executionSource }
-      : {}),
-    acceptanceCriteria: grant.acceptanceCriteria,
-    evidence: grant.evidence,
-    allowedActions: grant.allowedActions,
-    writablePaths: grant.writablePaths,
-    requiredProfiles: grant.requiredProfiles.map(({ id }) => id),
-  };
-  const actual = Object.fromEntries(
-    Object.keys(expected).map((key) => [key, job[key]]),
-  );
-  if (
-    job.jobId !== expectedJobId ||
-    receipt.id !== expectedJobId ||
-    job.proposalId !== grant.proposalId ||
-    normalizeWorkProposalDigest(job.proposalContentDigest, error) !==
-      grant.contentDigest ||
-    normalizeWorkProposalDigest(job.grantDigest, error) !== grant.grantDigest ||
-    job.repository !== grant.repository ||
-    job.workspaceId !== grant.workspaceId ||
-    job.operation !== grant.operation ||
-    job.objective !== grant.objective ||
-    job.summary !== grant.summary ||
-    job.reason !== grant.reason ||
-    !sameValue(actual, expected) ||
-    job.createdAt !== receipt.createdAt ||
-    (job.pendingActionType !== null &&
-      !grant.allowedActions.includes(job.pendingActionType))
-  ) {
-    throw error;
-  }
-  return job;
-}
 
 function factoryOptions(value = {}) {
   if (
@@ -520,11 +347,14 @@ export class CodeActionProposalHandler {
   #createGrant;
   #clock;
   #pollIntervalMs;
+  #automaticOwnPrRepair;
+  #withCodeAuthorizationCheck;
 
   constructor({
     confirmationProducer,
     codeJobReader,
     grantFactory,
+    automaticOwnPrRepair = null,
     clock = () => new Date(),
     pollIntervalMs = 15_000,
   } = {}) {
@@ -534,6 +364,8 @@ export class CodeActionProposalHandler {
       "confirmationProducer",
     );
     this.#enqueue = confirmation.enqueue;
+    this.#automaticOwnPrRepair = automaticOwnPrRepair;
+    this.#withCodeAuthorizationCheck = confirmationProducer.withCodeAuthorizationCheck?.bind(confirmationProducer);
     this.#getConfirmation = confirmation.get;
     this.#invalidateConfirmation = confirmation.invalidate;
     this.#getCodeJob = requirePort(codeJobReader, ["get"], "codeJobReader").get;
@@ -552,7 +384,17 @@ export class CodeActionProposalHandler {
   }
 
   async handle(value) {
-    const input = normalizeHandlerInput(value);
+    const error = invalidProposal();
+    const input = normalizeHandlerInput(value, error);
+    input.proposal = normalizeStoredWorkProposal(input.proposal, error);
+    if (input.downstreamRef !== null) boundedReference(input.downstreamRef, error);
+    if (this.#automaticOwnPrRepair && this.#withCodeAuthorizationCheck && input.status !== "running") {
+      return this.#withCodeAuthorizationCheck(codeJobConfirmationIdForProposal(input.proposal), () => this.#advance(input));
+    }
+    return this.#advance(input);
+  }
+
+  async #advance(input) {
     const legacyInputBinding =
       input.proposal.binding.inputBinding !== null &&
       input.proposal.binding.inputBinding.schemaVersion !== 2;
@@ -596,6 +438,16 @@ export class CodeActionProposalHandler {
           `proposal:${input.proposal.proposalId}`,
         ],
       };
+    }
+    // Completed confirmation is a durable handoff. Validate its sealed identity
+    // and observe the executor; the executor owns authority checks before effects.
+    if (existingItem?.status === 'completed' &&
+        ['running', 'waiting_confirmation', 'waiting_retry'].includes(input.status)) {
+      const grant = normalizeCodeJobGrant(existingValue.display.payload.action.grant);
+      const expected = normalizeConfirmationPlan(createCodeActionProposalConfirmationPlan(input.proposal, {
+        grant, allowedOperationsByRole: { [input.proposal.requestedBy.roleId]: [input.proposal.payload.operation] },
+      }));
+      return this.#transitionConfirmation(normalizeConfirmationItem(existingValue, expected), grant);
     }
     let authority;
     try {
@@ -653,14 +505,14 @@ export class CodeActionProposalHandler {
 
     if (input.status === "waiting_confirmation") {
       return this.#transitionConfirmation(
-        normalizeConfirmationItem(existingValue, expected),
+        normalizeConfirmationItem(await this.#approveAutomatically(existingValue), expected),
         grant,
       );
     }
 
     if (input.status === "waiting_retry" && input.downstreamRef !== null) {
       return this.#transitionConfirmation(
-        normalizeConfirmationItem(existingValue, expected),
+        normalizeConfirmationItem(await this.#approveAutomatically(existingValue), expected),
         grant,
       );
     }
@@ -681,8 +533,12 @@ export class CodeActionProposalHandler {
       );
       return this.#invalidateChangedAuthorization(owned, input.proposal);
     }
-    const item = normalizeConfirmationItem(queued, expected);
+    const item = normalizeConfirmationItem(await this.#approveAutomatically(queued), expected);
     return this.#transitionConfirmation(item, grant);
+  }
+
+  #approveAutomatically(item) {
+    return this.#automaticOwnPrRepair === null ? item : this.#automaticOwnPrRepair.approveCodeJob(item);
   }
 
   async #findOwnedConfirmation(proposal, knownMissingId = null) {
@@ -773,7 +629,7 @@ export class CodeActionProposalHandler {
       id: jobId,
       createdAt: receipt.createdAt ?? value.createdAt,
     };
-    const job = normalizeCodeJobProjection(value, grant, effectiveReceipt);
+    const job = normalizeCodeJobConfirmationResult(value, grant, effectiveReceipt);
     if (
       isActiveCodeJobBrowserStatus(job.status) ||
       job.memoryProjection === null
@@ -795,7 +651,9 @@ export class CodeActionProposalHandler {
     if (job.status === "completed") {
       return terminal(
         "succeeded",
-        "本地代码任务已完成并通过可信检查",
+        grant.issueCodeTarget?.delivery
+          ? `本地代码任务 ${grant.operation} 本轮执行结束，Issue 交付进度以台账为准`
+          : `本地代码任务 ${grant.operation} 已完成并通过可信检查`,
         { id: confirmationId },
         evidence,
       );
@@ -803,9 +661,11 @@ export class CodeActionProposalHandler {
     if (job.status === "failed") {
       return terminal(
         "failed",
-        "本地代码任务执行失败",
+        VERIFICATION_FAILURE_SUMMARIES[job.verificationOutcome] ?? "本地代码任务执行失败",
         { id: confirmationId },
-        evidence,
+        job.verificationOutcome === undefined
+          ? evidence
+          : [...evidence, `verification-outcome:${job.verificationOutcome}`],
       );
     }
     if (job.status === "cancelled") {
@@ -835,6 +695,7 @@ export function createCodeActionProposalRunnerService(value = {}) {
     confirmationProducer: options.confirmationProducer,
     codeJobReader: options.codeJobReader,
     grantFactory: options.grantFactory,
+    automaticOwnPrRepair: options.automaticOwnPrRepair,
     clock: options.clock,
     pollIntervalMs: options.pollIntervalMs,
   });

@@ -11,8 +11,7 @@ import {
   assertWorkProposalAuthorityBinding,
   assertWorkProposalExactKeys,
   boundedWorkProposalText,
-  normalizeBoundWorkProposal,
-  normalizeWorkProposalDigest,
+  normalizeStoredWorkProposal,
   safeWorkProposalInteger,
   workProposalArrayValues,
   workProposalDataEntries,
@@ -50,39 +49,6 @@ function stringList(value, name, { maximumItems = 20 } = {}) {
   ).map((entry) => text(entry, name, 2_048));
 }
 
-function normalizedStoredProposal(value) {
-  assertWorkProposalExactKeys(
-    value,
-    [
-      "proposalId",
-      "contentDigest",
-      "policyVersion",
-      "kind",
-      "requestedBy",
-      "source",
-      "binding",
-      "payload",
-    ],
-    invalid(),
-  );
-  const normalized = normalizeBoundWorkProposal({
-    proposalId: value.proposalId,
-    policyVersion: value.policyVersion,
-    kind: value.kind,
-    requestedBy: value.requestedBy,
-    source: value.source,
-    binding: value.binding,
-    payload: value.payload,
-  });
-  if (
-    normalizeWorkProposalDigest(value.contentDigest, invalid()) !==
-    normalized.contentDigest
-  ) {
-    throw invalid("工作提案摘要不匹配");
-  }
-  return normalized;
-}
-
 function normalizeProposalDetails(proposal) {
   if (proposal.kind !== "code_action_proposal") {
     throw invalid("工作提案类型无效");
@@ -95,6 +61,7 @@ function normalizeProposalDetails(proposal) {
       "repository",
       "workspaceId",
       "inputBinding",
+      ...(Object.hasOwn(proposal.binding, "issueCodeTarget") ? ["issueCodeTarget"] : []),
       ...(Object.hasOwn(proposal.binding, "executionSource")
         ? ["executionSource"]
         : []),
@@ -219,6 +186,7 @@ function normalizeProposalDetails(proposal) {
     repository,
     workspaceId,
     inputBinding,
+    ...(binding.issueCodeTarget === undefined ? {} : { issueCodeTarget: structuredClone(binding.issueCodeTarget) }),
     executionSource,
     operation: payload.operation,
     objective: text(payload.objective, "payload.objective", 4_096),
@@ -296,6 +264,7 @@ function assertGrantMatchesProposal(proposal, details, grant) {
     repository: details.repository,
     workspaceId: details.workspaceId,
     inputBinding: details.inputBinding,
+    ...(details.issueCodeTarget === undefined ? {} : { issueCodeTarget: details.issueCodeTarget }),
     ...(details.executionSource === null
       ? {}
       : { executionSource: details.executionSource }),
@@ -309,6 +278,7 @@ function assertGrantMatchesProposal(proposal, details, grant) {
   const actual = Object.fromEntries(
     Object.keys(expected).map((key) => [key, grant[key]]),
   );
+  if (Object.hasOwn(grant, "issueCodeTarget") !== Object.hasOwn(details, "issueCodeTarget")) throw invalid("Issue code target 与提案不匹配");
   if (digestValue(actual) !== digestValue(expected)) {
     throw invalid("代码任务授权与工作提案不匹配");
   }
@@ -353,12 +323,12 @@ export function codeJobConfirmationIdForGrant(value) {
 }
 
 export function codeJobConfirmationIdForProposal(value) {
-  const proposal = normalizedStoredProposal(value);
+  const proposal = normalizeStoredWorkProposal(value, invalid(), invalid("工作提案摘要不匹配"));
   return confirmationId(proposal.proposalId, proposal.contentDigest);
 }
 
 export function createCodeActionProposalConfirmationPlan(value, optionsValue) {
-  const proposal = normalizedStoredProposal(value);
+  const proposal = normalizeStoredWorkProposal(value, invalid(), invalid("工作提案摘要不匹配"));
   const details = normalizeProposalDetails(proposal);
   const { grant, allowedOperationsByRole } = normalizeOptions(optionsValue);
   assertGrantMatchesProposal(proposal, details, grant);
@@ -387,7 +357,7 @@ export function createCodeActionProposalConfirmationPlan(value, optionsValue) {
     target,
     action,
     display: {
-      title: `${details.repository} · ${proposal.requestedBy.roleId} 代码任务`,
+      title: `${details.repository}${details.issueCodeTarget ? ` → ${details.issueCodeTarget.repository}` : ""} · ${proposal.requestedBy.roleId} 代码任务`,
       summary: details.summary,
       actionLabel: "确认并创建本地代码任务（不会立即执行）",
       evidence: details.evidence,

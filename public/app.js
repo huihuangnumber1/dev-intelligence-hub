@@ -7,8 +7,15 @@ import {
 } from "./configuration-view-support.js";
 import {
   createConfirmationDialogOwnership,
+  createExternalConfirmationReconciler,
+  createInternalConfirmationReconciler,
   createSessionDeferredConfirmationStore,
 } from "./confirmation-dialog-support.js";
+import { postAttentionDuringFactRefresh } from "./attention-submission.js";
+import { internalAttentionDisplay } from "./internal-attention-display.js";
+import { createMobileControl, mobileRequestId } from "./mobile-control.js";
+import { maintenanceAttentionMarkup } from "./maintenance-attention.js";
+import { summarizeDashboardErrors } from "./status-error-summary.js";
 import { bindConfigurationFormController } from "./configuration-form-controller.js";
 import {
   configurationDocumentFromForm,
@@ -20,12 +27,14 @@ import {
   githubTargetUrl,
 } from "./github-target-link.js";
 import { githubItemDetailMarkup } from "./github-item-detail.js";
+import { issuePrDetailMarkup, issuePrSummary } from "./issue-pr-status.js";
 import { renderConfigurationSettingsSkeleton } from "./settings-view.js";
 import { renderSystemStatus } from "./system-status-view.js";
 import { announcementDetailMarkup } from "./announcement-markup.js";
 import { dingtalkDetailMarkup } from "./dingtalk-detail-markup.js";
 import {
-  manualWorkAssignmentMarkup,
+  bindManualWorkAssignment,
+  createIssueSelection,
   createManualWorkAssignmentAttempts,
 } from "./manual-work-assignment.js";
 import {
@@ -39,6 +48,8 @@ import {
 } from "./review-handoff-routing.js";
 import { createWorkflowView } from "./workflow-view.js";
 import { createWorkView } from "./work-view.js";
+import { escapeHtml, relativeTime, workStatusPresentation } from "./view-format.js";
+import { createTaskRunsView } from "./task-runs-view.js";
 import {
   createPrEmployeeRecoveryIntent,
   isPrEmployeeRecoveryIntentCurrent,
@@ -67,11 +78,15 @@ const configurationActivationActions = Object.freeze({
   }),
 });
 
+const lanReadOnly = location.hostname !== "127.0.0.1";
+const localViews = new Set(["signals", "memory", "configuration", "workflow", "newTask"]);
+if (lanReadOnly) document.body.classList.add("lan-read-only");
 const content = document.querySelector("#content");
 const refreshButton = document.querySelector("#refresh-button");
 const lastUpdated = document.querySelector("#last-updated");
 const sourceHealth = document.querySelector("#source-health");
 const statusBanner = document.querySelector("#status-banner");
+const publicationNotice = document.querySelector("#issue-publication");
 const dialog = document.querySelector("#detail-dialog");
 const dialogContent = document.querySelector("#dialog-content");
 const detailCloseButton = dialog.querySelector(".dialog-close");
@@ -82,15 +97,30 @@ const confirmationCloseButton = confirmationDialog.querySelector(
 );
 const confirmationDialogOwnership = createConfirmationDialogOwnership();
 const pageTitle = document.querySelector("#page-title");
+const taskRunsView = createTaskRunsView({
+  container: document.querySelector("#task-runs"),
+  dialog: document.querySelector("#task-run-dialog"),
+  embedded: true,
+});
 
 let dashboard = null;
 let employeeRoles = [];
+let showRoleSettings = false;
+let showAdvancedConfiguration = false;
 let employeeRolesLoaded = false;
 let employeeRolesError = "";
 let employeeRolesRequestSequence = 0;
 let lastAppliedEmployeeRolesRequest = 0;
 let employeeRolesAbortController = null;
-const manualWorkAssignmentAttempts = createManualWorkAssignmentAttempts();
+let maintenanceAttention = { items: [], total: 0, loaded: false, error: "" };
+let maintenanceRequestSequence = 0;
+let maintenanceReadInFlight = null;
+const replyInbox = document.querySelector("#reply-inbox");
+let questions = [];
+const mobile = lanReadOnly && location.hostname.startsWith("100.")
+  ? createMobileControl(() => { if (dashboard) render(); }, showQuestions) : null;
+const manualWorkAssignmentAttempts = createManualWorkAssignmentAttempts(mobile ? mobileRequestId : undefined);
+const issueSelection = createIssueSelection(manualWorkAssignmentAttempts, mobile?.start);
 let currentView = "overview";
 let itemIndex = new Map();
 let jobIndex = new Map();
@@ -177,6 +207,7 @@ let activeConfirmationKey = "";
 let codeJobDetailFocusIntent = null;
 let configurationState = null;
 let configurationLoadError = "";
+let qtUiInventory = null;
 let configurationRequestSequence = 0;
 let lastAppliedConfigurationRequest = 0;
 let configurationAbortController = null;
@@ -240,14 +271,16 @@ function attentionNextUrl() {
 }
 
 const viewTitles = {
+  workbench: "任务工作台",
   overview: "今天需要你推动什么",
   prs: "Pull Requests",
   issues: "分配给我的 Issues",
   versions: "版本与里程碑",
   signals: "钉钉中的行动信号",
-  employees: "你的数字员工",
+  employees: "任务与答复",
   memory: "搜索做过的事情",
-  workflow: "工作流指挥",
+  workflow: "路由诊断",
+  newTask: "新建任务",
   work: "主动工作台账",
   "automation-tests": "自动化测试库",
   configuration: "配置中心",
@@ -263,12 +296,15 @@ function isConfigurationBackedView(view = currentView) {
 }
 
 const workflowView = createWorkflowView({
+  requestIdFactory: lanReadOnly ? () => "lan-read-only" : undefined,
   onChange() {
-    if (dashboard && currentView === "workflow") render();
+    if (dashboard && ["workflow", "newTask"].includes(currentView)) render();
   },
 });
 
 const workView = createWorkView({
+  readOnly: lanReadOnly,
+  requestIdFactory: lanReadOnly ? () => "lan-read-only" : undefined,
   onChange() {
     if (dashboard && currentView === "work") render();
   },
@@ -296,26 +332,6 @@ const workView = createWorkView({
   },
 });
 
-function escapeHtml(value = "") {
-  return String(value)
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#039;");
-}
-
-function relativeTime(value) {
-  if (!value) return "未知时间";
-  const seconds = Math.round((Date.now() - Date.parse(value)) / 1000);
-  if (Math.abs(seconds) < 60) return "刚刚";
-  const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `${minutes} 分钟前`;
-  const hours = Math.round(minutes / 60);
-  if (hours < 24) return `${hours} 小时前`;
-  return `${Math.round(hours / 24)} 天前`;
-}
-
 function kindLabel(item) {
   return {
     pull_request: "PR",
@@ -325,6 +341,7 @@ function kindLabel(item) {
     conversation: "CHAT",
     announcement: "NOTICE",
     message: "TODAY",
+    mail: "邮件",
   }[item.kind] || item.kind.toUpperCase();
 }
 
@@ -354,7 +371,7 @@ function employeeStateLabel(value) {
   return {
     disabled: "未启用",
     paused: "已暂停",
-    observing: "主动观察中",
+    observing: "已启用",
     working: "正在工作",
     waiting_user: "等待你确认",
     degraded: "部分能力异常",
@@ -427,6 +444,7 @@ function workItem(item) {
   const source = item.repo
     ? `${escapeHtml(item.repo)} #${item.number}`
     : escapeHtml(item.context || kindLabel(item));
+  const issueProgress = issuePrSummary(item);
   return `
     <button class="work-item" data-item-id="${escapeHtml(item.id)}">
       <span class="priority ${priorityClass}">${item.score ?? "—"}</span>
@@ -437,6 +455,7 @@ function workItem(item) {
           <span>${source}</span>
           <span>${relativeTime(item.updatedAt)}</span>
         </span>
+        ${issueProgress ? `<span class="item-progress">${escapeHtml(issueProgress.label)} · 关闭判断：${escapeHtml(issueProgress.closeAdvice)}</span>` : ""}
       </span>
       <span class="reason ${reasonClass}">${escapeHtml(reason)}</span>
     </button>`;
@@ -505,7 +524,9 @@ function metrics(counts) {
 
 function employeeJob(job) {
   jobIndex.set(job.id, job);
-  const summary = job.summary || job.triggerReason || job.error || "等待员工处理";
+  const summary = job.status === "superseded"
+    ? "历史快照：后续 PR 状态已替代这次判断"
+    : job.summary || job.triggerReason || job.error || "等待员工处理";
   return `
     <button class="employee-job" data-job-id="${escapeHtml(job.id)}">
       <span class="employee-job-main">
@@ -516,6 +537,14 @@ function employeeJob(job) {
     </button>`;
 }
 
+const historicalPrJobStatuses = new Set([
+  "published",
+  "accepted",
+  "rejected",
+  "dismissed",
+  "superseded",
+]);
+
 function employeePanel({ expanded = false } = {}) {
   const employee = dashboard.employee;
   if (!employee?.role) {
@@ -525,8 +554,14 @@ function employeePanel({ expanded = false } = {}) {
     </section>`;
   }
   const { role } = employee;
-  const activeJob = employee.jobs.find((job) => job.status === "running");
-  const recentJobs = expanded ? employee.jobs : employee.jobs.slice(0, 3);
+  const currentJobs = employee.jobs.filter(
+    (job) => !historicalPrJobStatuses.has(job.status),
+  );
+  const historicalJobs = employee.jobs.filter((job) =>
+    historicalPrJobStatuses.has(job.status),
+  );
+  const activeJob = currentJobs.find((job) => job.status === "running");
+  const recentJobs = expanded ? currentJobs : currentJobs.slice(0, 3);
   const brain = role.brain?.provider
     ? `${role.brain.provider} / ${role.brain.model || "默认模型"}${role.brain.remoteCodeContext ? " · 代码上下文将发送到远程服务" : ""}`
     : "未配置大脑";
@@ -560,8 +595,11 @@ function employeePanel({ expanded = false } = {}) {
       ${
         recentJobs.length
           ? `<div class="employee-jobs">${recentJobs.map(employeeJob).join("")}</div>`
-          : `<div class="empty">员工正在持续观察，尚未发现需要启动的新作业。</div>`
+          : `<div class="empty">当前没有需要推进的 PR 作业。</div>`
       }
+      ${expanded && historicalJobs.length
+        ? `<details class="employee-job-history"><summary>历史作业（${historicalJobs.length}）</summary><div class="employee-jobs">${historicalJobs.map(employeeJob).join("")}</div></details>`
+        : ""}
     </section>`;
 }
 
@@ -582,34 +620,7 @@ function roleTaskBrainLabel(role) {
   );
 }
 
-function roleWorkloadStatusLabel(status) {
-  return {
-    queued: "待领取",
-    working: "处理中",
-    dispatch_pending: "等待派发",
-    waiting_user: "等待答复",
-    waiting_condition: "等待条件",
-    waiting_external: "等待授权",
-    retry_wait: "等待重试",
-    blocked: "已阻塞",
-  }[status] || status || "未知";
-}
-
-function reviewWorkStage(status) {
-  return {
-    queued: { step: "第 1/5 步", label: "已分配，等待领取", owner: "PR 工程师" },
-    working: { step: "第 2/5 步", label: "正在审查当前 Head", owner: "PR 工程师" },
-    dispatch_pending: { step: "第 3/5 步", label: "正在生成 Review 建议", owner: "系统" },
-    waiting_user: { step: "第 4/5 步", label: "等待你补充判断", owner: "你" },
-    waiting_condition: { step: "第 4/5 步", label: "等待检查或外部条件", owner: "条件满足后由 PR 工程师继续" },
-    waiting_external: { step: "第 4/5 步", label: "Review 建议已生成，等待你确认发布", owner: "你" },
-    retry_wait: { step: "第 3/5 步", label: "审查暂未完成，等待自动重试", owner: "PR 工程师" },
-    blocked: { step: "链路受阻", label: "需要处理阻塞原因后继续", owner: "你或任务负责人" },
-    completed: { step: "第 5/5 步", label: "Review 已发布或任务已完成", owner: "下一棒岗位 / 合并负责人" },
-  }[status] || { step: "状态未知", label: roleWorkloadStatusLabel(status), owner: "待系统确认" };
-}
-
-function roleWorkloadTask(task, roleId) {
+function roleWorkloadTask(task) {
   const subject = task?.subject;
   const sourceUrl = githubTargetUrl({
     resourceType: subject?.kind,
@@ -619,14 +630,13 @@ function roleWorkloadTask(task, roleId) {
   const titleMarkup = sourceUrl
     ? `<a href="${escapeHtml(sourceUrl)}" target="_blank" rel="noopener noreferrer">${title}</a>`
     : `<span>${title}</span>`;
-  const isReviewRole = ["pr-engineer", "pr-reviewer"].includes(roleId);
-  const stage = isReviewRole ? reviewWorkStage(task?.status) : null;
+  const status = workStatusPresentation(task?.status, task?.statusReason);
   return `<li>
-    <span class="status-pill status-${escapeHtml(task?.status || "unknown")}">${escapeHtml(roleWorkloadStatusLabel(task?.status))}</span>
+    <span class="status-pill status-${status.className}">${escapeHtml(status.label)}</span>
     <div class="employee-role-task-copy">
       ${titleMarkup}
-      ${stage ? `<small><strong>${escapeHtml(stage.step)}</strong> · ${escapeHtml(stage.label)} · 下一责任人：${escapeHtml(stage.owner)}</small>` : ""}
-      ${task?.statusReason ? `<small class="employee-role-task-diagnostic">台账原因：${escapeHtml(task.statusReason)}</small>` : ""}
+      ${status.next ? `<small>${escapeHtml(status.next)}</small>` : ""}
+      ${!status.next && task?.status === "blocked" && task.statusReason ? `<small class="employee-role-task-diagnostic">台账原因：${escapeHtml(task.statusReason)}</small>` : ""}
     </div>
   </li>`;
 }
@@ -643,9 +653,8 @@ function roleWorkloadMarkup(role) {
   const tasks = Array.isArray(workload.tasks) ? workload.tasks.slice(0, 3) : [];
   return `<section class="employee-role-workload" aria-label="当前任务">
     <div class="employee-role-workload-heading">
-      <strong>当前任务</strong>
+      <strong>${escapeHtml(role.name)} · ${escapeHtml(employeeStateLabel(role.state))}</strong>
       <span class="employee-role-workload-actions">
-        ${["pr-engineer", "pr-reviewer"].includes(role.id) && Number(counts.waiting) > 0 ? '<button type="button" class="secondary-button" data-role-confirmations>处理确认队列</button>' : ""}
         <button type="button" class="secondary-button" data-role-work="${escapeHtml(role.id)}">查看该岗位任务</button>
       </span>
     </div>
@@ -656,7 +665,7 @@ function roleWorkloadMarkup(role) {
       <div><dt>阻塞</dt><dd>${Number(counts.blocked) || 0}</dd></div>
     </dl>
     ${tasks.length
-      ? `<ul class="employee-role-task-list">${tasks.map((task) => roleWorkloadTask(task, role.id)).join("")}</ul>`
+      ? `<ul class="employee-role-task-list">${tasks.map(roleWorkloadTask).join("")}</ul>`
       : '<p class="employee-role-task-empty">当前没有进行中的任务</p>'}
   </section>`;
 }
@@ -670,7 +679,6 @@ function employeeRoleCard(role) {
       <span class="status-pill status-${escapeHtml(role.state)}">${escapeHtml(employeeStateLabel(role.state))}</span>
     </div>
     <p>${escapeHtml(role.mission || "尚未配置岗位使命")}</p>
-    ${roleWorkloadMarkup(role)}
     <dl class="employee-role-meta">
       <div><dt>日常大脑</dt><dd>${escapeHtml(roleBrainLabel(role))}</dd></div>
       <div><dt>任务大脑</dt><dd>${escapeHtml(roleTaskBrainLabel(role))}</dd></div>
@@ -733,12 +741,15 @@ function confirmationPendingMarkup() {
     return '<div class="empty">正在读取下一项确认…</div>';
   }
   const [entry] = pendingConfirmations();
+  const managed = confirmationQueueState.systemManagedCount || 0;
+  const automaticStatus = managed > 0
+    ? `<p class="confirmation-note">系统正在自动处理 ${managed} 项请求，无需你确认。进展可在任务工作台和确认历史查看。</p>` : "";
   if (!entry) {
-    return '<div class="empty">当前没有需要你处理的确认。</div>';
+    return automaticStatus || '<div class="empty">当前没有需要你处理的确认。</div>';
   }
   const item = entry.item || entry.job;
-  const title = item.display?.title || item.title || "待确认事项";
-  const summary = item.display?.summary || item.summary || "等待你逐项判断";
+  const title = item.display?.title || item.title || questionSource(item) || "待确认事项";
+  const summary = item.display?.summary || item.summary || item.question || "等待你逐项判断";
   const roleId = item.requestedBy?.roleId || item.producer?.roleId || "未标注岗位";
   const pendingCount = Number.isInteger(confirmationQueueState.pendingCount)
     ? Math.max(confirmationQueueState.pendingCount, pendingConfirmations().length)
@@ -755,7 +766,7 @@ function confirmationPendingMarkup() {
     : entry.kind === "review_draft"
       ? "接受或驳回只处理这份本地 Review 草稿，不会直接写入 GitHub；如果存在受控发布动作，它会作为另一项授权单独确认。"
     : "确认或驳回后，结果会进入下方“只读确认历史”；选择“稍后”仍保留在待确认队列。";
-  return `<article class="confirmation-pending-item">
+  return `${automaticStatus}<article class="confirmation-pending-item">
     <div class="confirmation-history-row-heading">
       <strong>${escapeHtml(title)}</strong>
       <span class="status-pill status-waiting_user">下一项</span>
@@ -786,6 +797,8 @@ function confirmationHistoryItemMarkup(item) {
       <span class="status-pill status-${escapeHtml(item.status)}">${escapeHtml(confirmationHistoryStatusLabel(item.status))}</span>
     </div>
     <p>${escapeHtml(item.summary || "")}</p>
+    ${item.automaticReview ? `<p><strong>自动 Review · ${escapeHtml({ APPROVE: "通过", REQUEST_CHANGES: "需修改", COMMENT: "评论" }[item.automaticReview.event] || "待核对")}</strong> · Head ${escapeHtml(item.automaticReview.headRefOid.slice(0, 8))} · <a href="${escapeHtml(item.automaticReview.url)}" target="_blank" rel="noreferrer">在 GitHub 查看</a></p>` : ""}
+    ${item.automaticOwnPrRepair ? `<p><strong>自动修复我的 PR · ${item.automaticOwnPrRepair.stage === "push" ? "更新原 PR" : "创建开发任务"}</strong></p>` : ""}
     <small>${escapeHtml(confirmationHistoryKindLabel(item.kind))} · ${escapeHtml(roleId)} · ${escapeHtml(workItemId)} · ${escapeHtml(relativeTime(item.updatedAt))}${item.retryable ? " · 可再次逐项确认" : ""}</small>
     ${item.diagnosticCode ? `<code class="confirmation-history-diagnostic">诊断：${escapeHtml(item.diagnosticCode)}</code>` : ""}
     ${item.ownerDecision?.type === "seal_unknown_and_forbid_replay" ? '<small class="confirmation-history-resolution">已承认结果未知并封存（禁止重放）</small>' : ""}
@@ -866,7 +879,7 @@ function confirmationCenterView() {
   return `<section class="section confirmation-center" aria-labelledby="confirmation-center-title">
     <div class="section-heading">
       <h2 id="confirmation-center-title">确认中心</h2>
-      <span>授权与咨询始终逐项处理</span>
+      <span>自动 Review 可在历史记录中追踪；其他授权与咨询逐项处理</span>
     </div>
     <div class="confirmation-center-grid">
       <section class="confirmation-center-panel" id="confirmation-pending-panel" aria-labelledby="confirmation-pending-title">
@@ -887,6 +900,7 @@ function confirmationCenterView() {
           <label for="confirmation-history-status">状态<select id="confirmation-history-status" name="status">${statusOptions}</select></label>
           <label for="confirmation-history-kind">类型<select id="confirmation-history-kind" name="kind">${kindOptions}</select></label>
           <label for="confirmation-history-role">岗位<select id="confirmation-history-role" name="roleId">${roleOptions}</select></label>
+          <label for="confirmation-history-automatic">记录<select id="confirmation-history-automatic" name="automatic"><option value="">全部记录</option><option value="true" ${confirmationHistoryFilters.automatic ? "selected" : ""}>自动 Review 记录</option></select></label>
           <button class="secondary-button" id="confirmation-history-apply" type="submit">应用筛选</button>
         </form>
         <p class="employee-error" id="confirmation-history-error" role="status" ${confirmationHistoryError ? "" : "hidden"}>${escapeHtml(confirmationHistoryError)}</p>
@@ -899,43 +913,29 @@ function confirmationCenterView() {
   </section>`;
 }
 
-function reviewFlowMarkup() {
-  const steps = [
-    ["1", "分配", "主控或你把 PR 交给 PR 工程师"],
-    ["2", "审查", "PR 工程师读取当前 Head、改动和检查结果"],
-    ["3", "形成建议", "生成 Approve、Request changes 或 Comment"],
-    ["4", "你确认发布", "未确认前不会写入 GitHub"],
-    ["5", "交接推进", "按结论交给测试、开发或 PR 岗位；最终由合并负责人决定"],
-  ];
-  return `<section class="section review-flow-section" aria-labelledby="review-flow-title">
-    <div class="section-heading">
-      <h2 id="review-flow-title">PR Review 工作方式</h2>
-      <span>Approve 不会自动发布，也不会自动合并</span>
-    </div>
-    <ol class="review-flow">${steps.map(([number, title, detail]) => `<li><span>${number}</span><div><strong>${title}</strong><small>${detail}</small></div></li>`).join("")}</ol>
-  </section>`;
-}
-
 function employeesView() {
   if (!employeeRolesLoaded) {
-    return '<section class="section"><div class="empty">正在读取岗位编制…</div></section>';
+    return '<section class="section"><div class="empty">正在读取任务进度…</div></section>';
   }
   const loadError = employeeRolesError
     ? `<p class="employee-error">${escapeHtml(employeeRolesError)}。系统会自动重试，其他指挥功能不受影响。</p>`
     : "";
-  const roster = employeeRoles.length
-    ? `<div class="employee-roster">${employeeRoles.map(employeeRoleCard).join("")}</div>`
-    : employeeRolesError
-      ? '<div class="empty">暂时无法显示岗位编制。</div>'
-      : '<div class="empty">尚未配置数字员工。</div>';
-  return `${reviewFlowMarkup()}
-    ${confirmationCenterView()}
+  const active = employeeRoles.filter(role => role.workload?.tasks?.length ||
+    Object.values(role.workload?.counts ?? {}).some(count => count > 0));
+  return `${lanReadOnly ? "" : confirmationCenterView()}
+    ${maintenanceAttention.total || maintenanceAttention.error ? maintenanceAttentionMarkup(maintenanceAttention) : ""}
     <section class="section">
-      <div class="section-heading"><h2>岗位编制</h2><span>${employeeRoles.length} ROLES · 每个岗位可独立配置大脑与权限</span></div>
+      <div class="section-heading"><h2>任务进度</h2>
+        ${lanReadOnly ? "" : `<div class="employee-actions">
+          <button class="secondary-button" data-role-settings aria-expanded="${showRoleSettings}">${showRoleSettings ? "收起" : "高级设置"} · 岗位与模型</button>
+          <button class="refresh-button" data-open-subview="newTask">新建任务</button>
+        </div>`}
+      </div>
       ${loadError}
-      ${roster}
+      ${active.length ? active.map(roleWorkloadMarkup).join("") : loadError ? "" : '<div class="empty">当前没有进行中的任务</div>'}
     </section>
-    ${employeePanel({ expanded: true })}`;
+    ${showRoleSettings ? `<div class="employee-roster">${employeeRoles.map(employeeRoleCard).join("")}</div>` : ""}
+    ${dashboard.employee?.role?.enabled || dashboard.employee?.jobs?.length ? employeePanel({ expanded: true }) : ""}`;
 }
 
 function memoryString(value) {
@@ -1154,7 +1154,7 @@ function overviewView() {
   const prs = pullRequestGroups();
   return [
     metrics(dashboard.counts),
-    employeePanel(),
+    dashboard.employee?.role?.enabled || dashboard.employee?.jobs?.length ? employeePanel() : "",
     section(
       "现在轮到我",
       prs.actionNow.slice(0, 7),
@@ -1192,14 +1192,82 @@ function activeAutomationTestSource(profileId) {
     activeConfigurationDocument()?.codeExecutor?.profiles?.[profileId],
   );
   const asset = plainRecord(profile?.asset);
-  return profile?.kind === "node-script" && typeof asset?.source === "string"
+  return ["node-script", "windows-test", "windows-build"].includes(profile?.kind) && typeof asset?.source === "string"
     ? asset.source
     : "";
 }
 
-function automationTestsView() {
+function qtUiInventoryView(inventory) {
+  if (!inventory) {
+    return `<div class="empty">${inventory === null ? "正在读取 Qt 自测进度…" : "当前服务未提供 Qt 自测记录。"}</div>`;
+  }
+  const stages = {
+    queued: "排队中", planning: "选择用例", preparing: "准备环境", building: "编译中",
+    testing: "执行自测", running: "执行中", restoring: "还原工作区", busy: "等待空闲",
+    needs_cases: "缺少用例", needs_build: "等待构建", needs_sample: "缺少样本",
+    needs_driver: "等待采集实测", session_failed: "源码检查未通过",
+    build_failed: "构建未完成 · 自动重试", native_failed: "Qt 组件测试未通过",
+    ui_interrupted: "采集结果待核实 · 已暂停重放",
+    needs_database: "等待测试库可用 · 自动复查",
+    yielded: "已让出窗口 · 等待自动继续",
+    manual_plan: "旧请求 · 待手动提供计划", not_applicable: "仅打包或 CI · Qt UI 不适用",
+    stopped: "历史请求 · 已停止观察",
+    login_required: "需在本机登录", unavailable: "执行环境不可用", failed: "未通过", passed: "通过",
+  };
+  const revision = head => head ? `<code>${escapeHtml(head.slice(0, 8))}</code>` : "";
+  const requests = inventory.requests.map(row => {
+    const stage = Object.hasOwn(stages, row.stage) ? row.stage : row.state;
+    const label = stage === "busy" && row.session?.builds === 2 ? "等待桌面空闲 · 自动继续"
+      : Object.hasOwn(stages, stage) ? stages[stage] : "状态待确认";
+    const color = ["not_applicable", "manual_plan", "stopped"].includes(stage) ? "disabled"
+      : stage === "passed" ? "passed" : ["failed", "unavailable", "session_failed", "native_failed", "build_failed", "ui_interrupted"].includes(stage) ? "failed"
+      : ["queued", "busy", "yielded", "needs_cases", "needs_driver", "needs_database", "needs_build", "needs_sample", "login_required"].includes(stage)
+        ? "waiting_user" : "running";
+    const issue = /(?:^|#)(\d+)$/.exec(row.issue || "");
+    const target = row.pullRequest ? `PR #${row.pullRequest}` : issue ? `Issue #${issue[1]}` : "候选提交";
+    const session = row.session;
+    const skill = session ? `<small>开发会话 · 源码检查 ${escapeHtml(session.checks - session.failures)}/${escapeHtml(session.checks)} 通过${session.harnessTests
+      ? ` · 测试脚本离线验证 ${escapeHtml(session.harnessTests)} 项通过` : ""}${session.builds
+      ? ` · 构建 ${escapeHtml(session.builds)}/2 完成` : ""} · ${session.nativeRun
+      ? `Qt 组件测试 ${escapeHtml(session.nativePassed)}/${escapeHtml(session.nativeCases)} 通过 · `
+      : `${escapeHtml(session.nativeCases)} 项组件测试、`}${escapeHtml(session.routes)} 条采集流程${stage === "ui_interrupted" ? "待核实" : "待执行"}</small>`
+      : row.skillPoints ? `<small>Qt 测试技能 · 参考 ${escapeHtml(row.skillPoints)} 个功能点${row.capture && stage === "needs_cases"
+      ? " · 采集流程需要实机驱动，历史记录仅供核对" : ""}</small>` : "";
+    const script = row.script ? `<small>脚本已执行 ${escapeHtml(row.script.steps)} 步${row.script.repairs
+      ? ` · 自动修正定位并复测 ${escapeHtml(row.script.repairs)} 次` : ""}</small>` : "";
+    const smoke = row.smoke?.length ? `<details><summary>冒烟用例 · ${row.smoke.length} 条未执行</summary>
+      ${row.smoke.map(check => `<small><strong>${escapeHtml(check.surface)}</strong> · ${escapeHtml(check.setup)}
+        <br>操作　${escapeHtml(check.action)}<br>预期　${escapeHtml(check.expected)}</small>`).join("")}</details>`
+      : row.smokeCount ? `<small>冒烟用例 · ${escapeHtml(row.smokeCount)} 条未执行，详情见电脑端</small>` : "";
+    return `<li>
+      <div><strong>${escapeHtml(target)}</strong> · ${escapeHtml(row.repository)}
+        <small>${revision(row.headOid)} · ${escapeHtml(relativeTime(row.updatedAt))}</small>${skill}${script}${smoke}</div>
+      <span class="status-pill status-${color}">${smoke ? "待接入实测" : label}</span>
+    </li>`;
+  });
+  const cases = inventory.cases.map(row => `<li>
+    <div><strong>${escapeHtml(row.title || row.scenario || row.id)}</strong>
+      <small>${escapeHtml([row.region, row.scope].filter(Boolean).join(" · "))}</small></div>
+    <div>${row.passes ? `通过 ${escapeHtml(row.passes)} 次` : "暂无通过记录"}
+      ${row.lastHead ? `<small>${revision(row.lastHead)} · ${escapeHtml(relativeTime(row.lastPassedAt))}</small>` : ""}</div>
+  </li>`);
+  return `<div class="section-heading"><h2>Qt 自测进度</h2><span>按提交记录</span></div>
+    <ul>${requests.join("") || "<li>暂无 Qt 自测请求</li>"}</ul>
+    <div class="section-heading"><h2>可复用 UI 用例</h2><span>${cases.length} 个场景</span></div>
+    <ul>${cases.join("") || "<li>暂无可复用用例</li>"}</ul>
+    <p>历史通过记录仅适用于对应提交。新版本需重新运行匹配的用例。</p>`;
+}
+
+function automationTestsView(inventory) {
+  return `<section class="automation-test-library">
+    <section class="qt-ui-inventory" aria-label="Qt 桌面自测">${qtUiInventoryView(inventory)}</section>
+    ${controlledScriptsView()}
+  </section>`;
+}
+
+function controlledScriptsView() {
   if (!hasConfigurationState()) {
-    return `<section class="automation-test-library"><div class="empty">${escapeHtml(configurationLoadError || "正在读取自动化测试库…")}</div></section>`;
+    return `<div class="empty">${escapeHtml(configurationLoadError || "正在读取受控脚本…")}</div>`;
   }
   const configuration = activeConfigurationDocument();
   const executor = plainRecord(configuration?.codeExecutor) || {};
@@ -1218,10 +1286,10 @@ function automationTestsView() {
   const pendingAssets = Object.values(
     plainRecord(pendingConfiguration?.codeExecutor?.profiles) || {},
   ).filter(
-    (profile) => profile?.kind === "node-script" && plainRecord(profile.asset),
+    (profile) => ["node-script", "windows-test", "windows-build"].includes(profile?.kind) && plainRecord(profile.asset),
   ).length;
   const assets = Object.entries(profiles)
-    .filter(([, profile]) => profile?.kind === "node-script" && plainRecord(profile.asset))
+    .filter(([, profile]) => ["node-script", "windows-test", "windows-build"].includes(profile?.kind) && plainRecord(profile.asset))
     .sort(([left], [right]) => left.localeCompare(right, "zh-CN"));
   const activeVersion = Number.isSafeInteger(runtimeVersion) ? runtimeVersion : null;
   const rows = assets.map(([profileId, profile]) => {
@@ -1234,19 +1302,27 @@ function automationTestsView() {
       .filter(([, workspaceId]) => workspaceIds.includes(workspaceId))
       .map(([repository]) => repository)
       .sort();
-    const automatic = activeVersion !== null && workspaceIds.length > 0;
+    const automatic = activeVersion !== null && executor.enabled === true && workspaceIds.length > 0;
+    const statusLabel = executor.enabled !== true
+      ? "执行器已关闭"
+      : activeVersion === null
+        ? "运行时未载入"
+        : automatic
+          ? "自动执行"
+          : "尚未绑定";
     return `<article class="automation-test-card">
       <header>
         <div>
           <p class="eyebrow">TEST ASSET / ${escapeHtml(profileId)}</p>
           <h2>${escapeHtml(asset.title)}</h2>
         </div>
-        <span class="status-pill ${automatic ? "status-active" : "status-waiting_user"}">${automatic ? "自动执行" : "尚未绑定"}</span>
+        <span class="status-pill ${automatic ? "status-active" : "status-waiting_user"}">${statusLabel}</span>
       </header>
       <p>${escapeHtml(asset.description)}</p>
       <dl>
         <div><dt>资产版本</dt><dd>v${escapeHtml(asset.version)}</dd></div>
-        <div><dt>运行镜像</dt><dd><code>${escapeHtml(profile.image)}</code></dd></div>
+        <div><dt>${profile.kind.startsWith("windows-") ? "Windows 运行程序" : "运行镜像"}</dt><dd><code>${escapeHtml(profile.nodeExecutable || profile.image)}</code></dd></div>
+        ${profile.kind === "windows-build" ? "<div><dt>验证类型</dt><dd>构建（不计为测试通过）</dd></div>" : ""}
         <div><dt>超时</dt><dd>${escapeHtml(profile.timeoutMs)} ms</dd></div>
         <div><dt>工作区</dt><dd>${workspaceIds.length ? workspaceIds.map(escapeHtml).join("、") : "未绑定"}</dd></div>
         <div><dt>自动复用仓库</dt><dd>${repositories.length ? repositories.map(escapeHtml).join("、") : "绑定工作区后生效"}</dd></div>
@@ -1257,12 +1333,10 @@ function automationTestsView() {
       </details>
     </article>`;
   }).join("");
-  return `<section class="automation-test-library">
-    <div class="automation-test-library-intro">
+  return `<div class="automation-test-library-intro">
       <div>
-        <p class="eyebrow">LOCAL / VERSIONED / REUSABLE</p>
-        <h2>受控自动化测试资产</h2>
-        <p>脚本正文和版本随配置摘要封印。绑定工作区后，开发或测试岗位处理该仓库的每个代码任务时都会自动执行；脚本不能从模型返回值临时替换。</p>
+        <h2>受控构建与测试脚本</h2>
+        <p>代码任务按工作区绑定自动执行脚本。Qt 桌面自测单独记录用例和结果。</p>
       </div>
       <button type="button" class="secondary-button" data-open-test-library-configuration>在配置中心管理</button>
     </div>
@@ -1271,8 +1345,7 @@ function automationTestsView() {
       <span>${activeVersion === null ? "当前运行时未载入 Active 配置" : `运行时配置 v${activeVersion}`} · ${Object.keys(bindings).length} 个工作区绑定</span>
     </div>
     ${pendingRestart ? `<div class="notice warning">配置 v${escapeHtml(storedVersion)} 已保存，等待重启；其中有 ${pendingAssets} 个脚本资产。本页卡片仅表示当前运行时实际执行的配置。</div>` : ""}
-    ${rows || '<div class="empty">当前还没有可复用脚本。请在配置中心新增“可复用自动化测试脚本”，再把它绑定到工作区。</div>'}
-  </section>`;
+    ${rows || '<div class="empty">当前还没有可复用脚本。</div>'}`;
 }
 
 function plainRecord(value) {
@@ -1596,7 +1669,8 @@ function configurationView() {
       currentPreviewBinding(),
       currentConfigurationBinding(),
     );
-  const structuredForm = configurationFormState
+  const advanced = initializationOpen || showAdvancedConfiguration || configurationEditorDirty || configurationEditorStale;
+  const structuredForm = advanced && configurationFormState
     ? renderConfigurationSettingsSkeleton({ state: configurationFormState })
     : "";
 
@@ -1626,23 +1700,23 @@ function configurationView() {
     <section class="configuration-status" aria-labelledby="configuration-status-title">
       <div class="configuration-status-heading">
         <div>
-          <p class="eyebrow">LOCAL CONFIGURATION / VERSIONED</p>
-          <h2 id="configuration-status-title">${safeMode ? "安全初始化模式" : "版本化配置"}</h2>
+          <h2 id="configuration-status-title">${safeMode ? "安全初始化模式" : "运行设置"}</h2>
         </div>
         <span class="status-pill ${initializationOpen ? "status-waiting_user" : "status-active"}">${escapeHtml(statusLabel)}</span>
       </div>
-      <p>${initializationOpen ? "当前没有 Active 配置。只有你确认的初始化草稿可以写入 v1，员工和外部动作保持关闭。" : "这里展示存储状态与当前进程实际使用状态；任何新版本或回滚都必须先预览，再由你逐项确认。"}</p>
-      <dl class="configuration-summary">
+      <p>${escapeHtml(runtime.label)}${draftId ? " · 有已保存的草稿" : ""}</p>
+      ${initializationOpen ? "<p>请先完成初始化。</p>" : `<button class="secondary-button" data-configuration-advanced aria-expanded="${advanced}" ${configurationEditorDirty || configurationEditorStale || configurationOperationPending ? "disabled" : ""}>${advanced ? "收起高级设置" : "高级设置"} · 模型、测试与权限</button>`}
+      ${advanced ? `<dl class="configuration-summary">
         <div><dt>存储版本</dt><dd>${activeVersion === null ? "尚无 Active" : `v${activeVersion}`}</dd></div>
         <div><dt>状态修订</dt><dd>${stateRevision ?? "未知"}</dd></div>
         <div><dt>当前草稿</dt><dd>${draftId ? `${escapeHtml(draftId)} · r${draftRevision ?? "?"}` : "尚未保存"}</dd></div>
         <div><dt>运行时</dt><dd>${escapeHtml(runtime.label)}</dd></div>
       </dl>
+      <p><button class="secondary-button" data-open-subview="workflow">路由诊断</button>
+        <a href="/jenkins.html">连接 Jenkins 构建日志</a></p>` : ""}
       ${migrationError ? `<p class="configuration-migration-error"><strong>启动配置未导入：</strong>${escapeHtml(migrationError)}</p>` : ""}
     </section>
-    ${editor}
-    ${configurationPreviewMarkup()}
-    ${configurationVersionsMarkup(activeVersion, activeEditingOpen)}
+    ${advanced ? editor + configurationPreviewMarkup() + configurationVersionsMarkup(activeVersion, activeEditingOpen) : ""}
   </div>`;
 }
 
@@ -1689,6 +1763,13 @@ function bindConfirmationHistoryView() {
 function render() {
   pageTitle.textContent = viewTitles[currentView];
   document.title = `${viewTitles[currentView]} · Development Intelligence Hub`;
+  document.querySelector('#task-runs').hidden = currentView !== 'workbench';
+  content.hidden = currentView === 'workbench';
+  if (currentView === 'workbench') return;
+  if (lanReadOnly && localViews.has(currentView)) {
+    content.innerHTML = '<div class="empty">此页面的详细内容仅在本机工作台可见。</div>';
+    return;
+  }
   if (!isConfigurationBackedView() && currentView !== "system" && !dashboard) {
     content.innerHTML = '<div class="empty">正在建立第一次数据快照。配置恢复不依赖该快照，可从“配置中心”继续。</div>';
     return;
@@ -1710,17 +1791,19 @@ function render() {
         )
       );
     },
-    issues: () =>
-      section("开放 Issues", dashboard.groups.myIssues, "没有分配给你的开放 Issue。"),
+    issues: () => lanReadOnly && !mobile?.paired
+      ? section("开放 Issues", dashboard.groups.myIssues, "没有分配给你的开放 Issue。")
+      : issueSelection.render(dashboard.groups.myIssues, workItem, dashboard.meta.issueActiveWindowDays ?? 14),
     versions: versionsView,
     signals: () =>
       dingtalkReportView() +
-      section("钉钉今日重点", dashboard.groups.dingtalk, "今天没有重要消息、公告、@我或待办。"),
+      section("钉钉今日重点", dashboard.groups.dingtalk, "今天没有重要消息、邮件、公告、@我或待办。"),
     employees: employeesView,
     memory: memoryView,
     workflow: () => workflowView.render(),
+    newTask: () => workflowView.renderRequest(),
     work: () => workView.render(),
-    "automation-tests": automationTestsView,
+    "automation-tests": () => automationTestsView(qtUiInventory),
     configuration: configurationView,
     system: () => renderSystemStatus({
       state: systemStatusState,
@@ -1732,6 +1815,15 @@ function render() {
   };
   const preservedHistoryPanel = preserveConfirmationHistoryPanel();
   content.innerHTML = views[currentView]();
+  bindWorkReplies();
+  content.querySelectorAll("[data-open-subview]").forEach(button => {
+    button.onclick = () => activateView(button.dataset.openSubview);
+  });
+  if (currentView === "issues" && (!lanReadOnly || mobile?.paired)) issueSelection.bind(content, render);
+  content.querySelector("[data-role-settings]")?.addEventListener("click", () => {
+    showRoleSettings = !showRoleSettings;
+    render();
+  });
   restoreConfirmationHistoryPanel(preservedHistoryPanel);
   content.querySelectorAll("[data-item-id]").forEach((button) => {
       button.addEventListener("click", () => showDetail(itemIndex.get(button.dataset.itemId)));
@@ -1754,6 +1846,13 @@ function render() {
   });
   content.querySelectorAll("[data-role-run]").forEach((button) => {
     button.addEventListener("click", handleRoleRun);
+  });
+  content.querySelector("[data-maintenance-reload]")?.addEventListener("click", () => void loadMaintenanceAttention());
+  content.querySelectorAll("[data-maintenance-attention]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const item = maintenanceAttention.items.find(({ requestId }) => requestId === button.dataset.maintenanceAttention);
+      if (item) showConfirmationEntry({ kind: "internal_request", item, key: `internal:${item.requestId}:${item.contentDigest}` }, 1);
+    });
   });
   content.querySelectorAll("[data-role-work]").forEach((button) => {
     button.addEventListener("click", handleRoleWork);
@@ -1780,7 +1879,7 @@ function render() {
   );
   content.querySelector("[data-open-test-library-configuration]")?.addEventListener(
     "click",
-    () => activateView("configuration"),
+    () => { showAdvancedConfiguration = true; activateView("configuration"); },
   );
   bindAutomationTestLibraryView();
   bindConfigurationView();
@@ -1929,6 +2028,10 @@ async function createSystemBackup() {
 }
 
 function bindConfigurationView() {
+  content.querySelector("[data-configuration-advanced]")?.addEventListener("click", () => {
+    showAdvancedConfiguration = !showAdvancedConfiguration;
+    render();
+  });
   content
     .querySelector("[data-brain-provider-status-reload]")
     ?.addEventListener("click", () => void loadBrainProviderStatus());
@@ -2493,6 +2596,11 @@ function detailRows(item) {
   };
   const relationLabels = {
     assigned: "分配给我",
+    mentioned: "明确 @我",
+    direct: "直接收件",
+    copied: "抄送给我",
+    followed: "订阅动态",
+    participated: "我参与的讨论",
     authored: "我创建的",
     review_requested: "等待我 Review",
   };
@@ -2567,6 +2675,8 @@ function listMarkup(items) {
 function showEmployeeJob(job) {
   if (!job) return;
   codeJobDetailFocusIntent = null;
+  const historical = historicalPrJobStatuses.has(job.status);
+  const summary = job.summary || job.triggerReason || job.error || "";
   const review = job.reviewBody
     ? `<section class="review-preview">
         <strong>${escapeHtml(reviewVerdictLabel(job.reviewVerdict))}</strong>
@@ -2606,7 +2716,8 @@ function showEmployeeJob(job) {
     <article class="detail employee-detail">
       <p class="eyebrow">PR EMPLOYEE / ${escapeHtml(jobStateLabel(job.status))}</p>
       <h2>${escapeHtml(job.repo)} #${job.number} · ${escapeHtml(job.title)}</h2>
-      <p>${escapeHtml(job.summary || job.triggerReason || job.error || "")}</p>
+      ${historical ? "<p>这是历史作业。以下判断和触发原因记录的是当时的 PR 状态，不代表当前仍需处理。</p>" : ""}
+      ${summary ? `<p>${historical ? "当时判断：" : ""}${escapeHtml(summary)}</p>` : ""}
       <h3>依据</h3>
       ${listMarkup(job.evidence)}
       <h3>建议步骤</h3>
@@ -2714,8 +2825,53 @@ function applyDashboard(
   return true;
 }
 
+function questionSource(item) {
+  return item.context?.find(row => row.label === "来源事件")?.value?.split(" · ").at(-1) ?? "";
+}
+
+function showQuestions(items, answeredId) {
+  const next = answeredId ? questions.filter(item => item.requestId !== answeredId) : items;
+  if (JSON.stringify(questions) === JSON.stringify(next)) return;
+  questions = next;
+  replyInbox.hidden = !next.length;
+  replyInbox.innerHTML = next.length ? `<h2>待答复 · ${next.length}</h2>` + next.map(item => `
+    <button type="button" data-reply-id="${escapeHtml(item.requestId)}">
+      <strong>${escapeHtml(questionSource(item) || item.role || item.producer?.roleId || "任务")}</strong>
+      <span>${escapeHtml(item.question)}</span><b>答复 →</b>
+    </button>`).join("") : "";
+  bindWorkReplies();
+}
+
+function bindWorkReplies() {
+  content.querySelectorAll("[data-reply-work]").forEach(button => {
+    const item = questions.find(q => (q.workItemId ?? q.producer?.workItemId) === button.dataset.replyWork);
+    button.hidden = !item;
+    if (item) button.dataset.replyId = item.requestId;
+    else delete button.dataset.replyId;
+  });
+}
+
+function openReply(event) {
+  const id = event.target.closest("[data-reply-id]")?.dataset.replyId;
+  if (!id) return;
+  const item = questions.find(q => q.requestId === id);
+  if (!item) {
+    event.target.closest("[data-reply-id]").textContent = "请示已更新，请刷新查看";
+    return;
+  }
+  if (dialog.open) closeDetailDialog();
+  if (mobile?.paired) mobile.reply(item);
+  else if (!lanReadOnly) showConfirmationEntry({
+    kind: "internal_request", item, key: `internal\u0000${item.requestId}\u0000${item.contentDigest}`,
+  }, questions.length);
+}
+
 function applyConfirmationQueue(nextState, sequence = ++confirmationRequestSequence) {
-  if (!nextState || sequence < lastAppliedConfirmationRequest) return false;
+  if (
+    !nextState ||
+    sequence < confirmationRequestSequence ||
+    sequence < lastAppliedConfirmationRequest
+  ) return false;
   lastAppliedConfirmationRequest = sequence;
   confirmationQueueState = {
     available: Boolean(nextState.available),
@@ -2724,14 +2880,25 @@ function applyConfirmationQueue(nextState, sequence = ++confirmationRequestSeque
     queueRevision:
       nextState.externalQueueRevision || nextState.queueRevision || 0,
     pendingCount: nextState.pendingCount || 0,
+    automaticReviewEnabled: nextState.automaticReviewEnabled === true,
+    systemManagedCount: nextState.systemManagedCount || 0,
     item: nextState.item || null,
   };
   confirmationQueueLoaded = true;
+  showQuestions(nextState.questions ?? []);
+  void reconcileActiveExternalConfirmation();
+  void reconcileActiveInternalConfirmation();
   return true;
 }
 
-function invalidateConfirmationQueueSnapshot() {
-  lastAppliedConfirmationRequest = ++confirmationRequestSequence;
+function invalidateConfirmationQueueSnapshot(
+  sequence = ++confirmationRequestSequence,
+) {
+  if (
+    sequence < confirmationRequestSequence ||
+    sequence < lastAppliedConfirmationRequest
+  ) return false;
+  lastAppliedConfirmationRequest = sequence;
   confirmationQueueLoaded = false;
   confirmationQueueState = {
     available: false,
@@ -2741,6 +2908,7 @@ function invalidateConfirmationQueueSnapshot() {
     pendingCount: 0,
     item: null,
   };
+  return true;
 }
 
 async function handleEmployeeControl(event) {
@@ -2794,6 +2962,7 @@ async function handleEmployeeRun(event) {
 }
 
 async function loadEmployeeRoles() {
+  if (currentView === "employees") void loadMaintenanceAttention();
   const sequence = ++employeeRolesRequestSequence;
   employeeRolesAbortController?.abort();
   const controller = new AbortController();
@@ -2814,6 +2983,9 @@ async function loadEmployeeRoles() {
     }
     lastAppliedEmployeeRolesRequest = sequence;
     employeeRoles = Array.isArray(payload.items) ? payload.items : [];
+    const pending = employeeRoles.find(role => role.id === "developer")?.workload?.pendingPublications ?? 0;
+    publicationNotice.hidden = !pending;
+    publicationNotice.textContent = pending ? `有 ${pending} 条 Issue 已通过自审。是否允许发布并送审？查看工作台账` : "";
     employeeRolesLoaded = true;
     employeeRolesError = "";
     if (dashboard && currentView === "employees") render();
@@ -2835,6 +3007,39 @@ async function loadEmployeeRoles() {
       employeeRolesAbortController = null;
     }
   }
+}
+
+function loadMaintenanceAttention({ afterCurrent = false } = {}) {
+  if (maintenanceReadInFlight) {
+    return afterCurrent
+      ? maintenanceReadInFlight.then(() => loadMaintenanceAttention())
+      : maintenanceReadInFlight;
+  }
+  const tracked = readMaintenanceAttention().finally(() => {
+    if (maintenanceReadInFlight === tracked) maintenanceReadInFlight = null;
+  });
+  maintenanceReadInFlight = tracked;
+  return tracked;
+}
+
+async function readMaintenanceAttention() {
+  const sequence = ++maintenanceRequestSequence;
+  try {
+    const response = await fetch("/api/attention/maintenance", { cache: "no-store", signal: AbortSignal.timeout(15_000) });
+    if (!response.ok) throw new Error(`读取系统故障失败（${response.status}）`);
+    const payload = await response.json();
+    if (!Array.isArray(payload.items) || !Number.isSafeInteger(payload.total) || payload.total < payload.items.length) {
+      throw new Error("系统故障列表格式无效");
+    }
+    if (sequence !== maintenanceRequestSequence) return;
+    const next = { items: payload.items, total: payload.total, loaded: true, error: "" };
+    if (JSON.stringify(next) === JSON.stringify(maintenanceAttention)) return;
+    maintenanceAttention = next;
+  } catch (error) {
+    if (sequence !== maintenanceRequestSequence) return;
+    maintenanceAttention = { ...maintenanceAttention, loaded: true, error: error.message || "读取系统故障失败" };
+  }
+  if (dashboard && currentView === "employees") render();
 }
 
 async function handleRoleControl(event) {
@@ -2904,7 +3109,7 @@ async function handleRoleConfirmations(event) {
     block: "start",
   });
   if (!requestedJob) {
-    showNextConfirmation();
+    showNextConfirmation(true);
     return;
   }
   try {
@@ -2993,6 +3198,7 @@ function normalizedConfirmationHistoryFilters(filters = {}) {
     status: allowedStatuses.has(status) ? status : "",
     kind: allowedKinds.has(kind) ? kind : "",
     roleId: validConfirmationHistoryRoleId(roleId) ? roleId : "",
+    ...(filters.automatic === true || filters.automatic === "true" ? { automatic: "true" } : {}),
   };
 }
 
@@ -3012,7 +3218,7 @@ function confirmationHistoryFiltersFromForm(form) {
 }
 
 function sameConfirmationHistoryFilters(left, right) {
-  return ["status", "kind", "roleId"].every(
+  return ["status", "kind", "roleId", "automatic"].every(
     (key) => left[key] === right[key],
   );
 }
@@ -3065,6 +3271,16 @@ function normalizedConfirmationHistoryItems(value) {
       createdAt: item.createdAt,
       updatedAt: item.updatedAt,
       retryable: item.retryable === true,
+      ...(["push", "code_task"].includes(item.automaticOwnPrRepair?.stage)
+        ? { automaticOwnPrRepair: { stage: item.automaticOwnPrRepair.stage } } : {}),
+      ...(item.automaticReview && ["APPROVE", "REQUEST_CHANGES", "COMMENT"].includes(item.automaticReview.event) &&
+        /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(item.automaticReview.headRefOid || "") &&
+        /^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+#[1-9]\d*$/.test(item.automaticReview.resourceId || "")
+        ? { automaticReview: { event: item.automaticReview.event, headRefOid: item.automaticReview.headRefOid,
+            url: (() => {
+              const prUrl = `https://github.com/${item.automaticReview.resourceId.replace("#", "/pull/")}`;
+              return typeof item.automaticReview.publishedUrl === "string" && item.automaticReview.publishedUrl.startsWith(`${prUrl}#pullrequestreview-`) && /^\d+$/.test(item.automaticReview.publishedUrl.slice(`${prUrl}#pullrequestreview-`.length)) ? item.automaticReview.publishedUrl : prUrl;
+            })() } } : {}),
       ...(reviewHandoff ? { reviewHandoff } : {}),
       ...(typeof item.diagnosticCode === "string" &&
           /^[A-Z][A-Z0-9_]{2,63}$/.test(item.diagnosticCode)
@@ -3096,6 +3312,8 @@ function updateConfirmationHistoryView({ syncFilters = false } = {}) {
   const role = form?.querySelector("#confirmation-history-role");
   if (syncFilters && status) status.value = confirmationHistoryFilters.status;
   if (syncFilters && kind) kind.value = confirmationHistoryFilters.kind;
+  const automatic = form?.querySelector("#confirmation-history-automatic");
+  if (syncFilters && automatic) automatic.value = confirmationHistoryFilters.automatic || "";
   if (role) {
     const options = confirmationHistoryRoleOptionsMarkup();
     if (role.innerHTML !== options) role.innerHTML = options;
@@ -3437,6 +3655,11 @@ async function handleMemoryLoadMore(event) {
 function showDetail(item) {
   if (!item) return;
   codeJobDetailFocusIntent = null;
+  const assignedIssue = item.kind === "issue" && item.relation === "assigned";
+  const replies = questions.filter(q => questionSource(q) === `${item.repo}#${item.number}` &&
+    q.context?.some(row => row.label === "来源事件" && row.value.startsWith(item.kind + ".")));
+  const mobileWork = mobile?.paired && item.state === "open" && item.updatedAt &&
+    (assignedIssue || item.kind === "pull_request");
   dialogContent.innerHTML = `
     <article class="detail">
       <p class="eyebrow">${kindLabel(item)} / EVIDENCE</p>
@@ -3445,58 +3668,49 @@ function showDetail(item) {
         : item.kind === "announcement"
         ? announcementDetailMarkup(item.title)
         : `<h2>${escapeHtml(item.title)}</h2>`}
+      ${replies.map(q => `<button type="button" class="refresh-button detail-reply" data-reply-id="${escapeHtml(q.requestId)}">答复并继续 · ${escapeHtml(q.question.slice(0, 48))}</button>`).join("")}
+      ${mobileWork ? `<fieldset class="mobile-work-actions" aria-label="执行任务">
+        ${assignedIssue ? '<button type="button" class="refresh-button" data-mobile-work="development">执行开发</button>' : ""}
+        <button type="button" class="${assignedIssue ? "secondary-button" : "refresh-button"}" data-mobile-work="testing">执行测试</button>
+        <output role="status">${assignedIssue ? "只需验证已有改动时，选「执行测试」。" : ""}</output>
+      </fieldset>` : ""}
       ${dingtalkDetailMarkup(item)}
       ${prLifecycleStatusMarkup(item)}
       ${brainAssessment(item)}
+      ${issuePrDetailMarkup(item)}
       ${githubItemDetailMarkup(item)}
       <dl class="detail-grid">${detailRows(item)}</dl>
       ${item.url ? `<a class="detail-source-link" href="${escapeHtml(item.url)}" target="_blank" rel="noreferrer">${["issue", "pull_request"].includes(item.kind) ? "在 GitHub 查看完整内容" : "在来源中打开"} →</a>` : ""}
-      ${manualWorkAssignmentMarkup(item)}
+      ${!lanReadOnly && ["pull_request", "issue"].includes(item.kind) ? '<div data-manual-work-assignment-container></div>' : ""}
     </article>`;
-  const assignmentForm = dialogContent.querySelector("[data-manual-work-assignment]");
-  assignmentForm?.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const button = form.querySelector("button[type=submit]");
-    if (button.disabled) return;
-    const status = form.querySelector("[data-manual-work-assignment-status]");
-    const data = new FormData(form);
-    button.disabled = true;
-    status.textContent = "正在创建共享任务…";
-    let request;
-    try {
-      request = manualWorkAssignmentAttempts.requestFor(item, {
-        workType: String(data.get("workType") || ""),
-        priority: String(data.get("priority") || ""),
-      });
-      const response = await fetch("/api/work/requests", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-mydashboard-action": "1",
-        },
-        body: JSON.stringify(request),
-      });
-      const result = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        throw new Error(result.error || `分配失败（${response.status}）`);
-      }
-      manualWorkAssignmentAttempts.complete(request.requestId);
-      form.closest(".manual-work-assignment").outerHTML =
-        manualWorkAssignmentMarkup(item, {
-          requestId: result.requestId,
-          workItemId: result.workItemId,
-          target: result.assignment?.target?.id,
-        });
-    } catch (error) {
-      status.textContent = `${error.message || "分配失败"}${request
-        ? ` 本页重试会继续原请求（${request.requestId}）。`
-        : ""}`;
-      if (request) button.textContent = "重试原请求";
-      button.disabled = false;
-    }
-  });
   dialog.showModal();
+  if (mobileWork) {
+    const actions = dialogContent.querySelector(".mobile-work-actions");
+    actions.onclick = async event => {
+      const button = event.target.closest("[data-mobile-work]");
+      if (!button || button.disabled || actions.disabled) return;
+      const workType = button.dataset.mobileWork;
+      const label = workType === "development" ? "开发" : "测试";
+      const output = actions.querySelector("output");
+      actions.disabled = true;
+      output.textContent = `正在提交${label}任务…`;
+      try {
+        const request = manualWorkAssignmentAttempts.requestFor(item, { workType, priority: "high" });
+        const result = await mobile.start(item, workType, request.requestId);
+        manualWorkAssignmentAttempts.complete(request.requestId);
+        button.disabled = true;
+        output.textContent = result.deduplicated ? `沿用现有${label}任务` : `${label}已提交，请在工作台账查看进度`;
+      } catch (error) {
+        output.textContent = error.message;
+      } finally {
+        actions.disabled = false;
+      }
+    };
+  }
+  return bindManualWorkAssignment(
+    dialogContent.querySelector("[data-manual-work-assignment-container]"), item,
+    { fetchImpl: fetch, attempts: manualWorkAssignmentAttempts },
+  );
 }
 
 function codeJobActionFocusIntent(element) {
@@ -3657,6 +3871,58 @@ function closeExternalConfirmation(owner) {
   activeExternalConfirmation = null;
   return true;
 }
+
+const reconcileActiveExternalConfirmation = createExternalConfirmationReconciler({
+  getCurrent() {
+    const owner = confirmationDialogOwnership.current();
+    if (!confirmationDialog.open || !activeExternalConfirmation || owner === null) return null;
+    return { owner, key: activeConfirmationKey, item: activeExternalConfirmation,
+      requestSequence: lastAppliedConfirmationRequest,
+      submitting: confirmationDialogOwnership.ownsSubmission(owner),
+      automaticReviewEnabled: confirmationQueueState.automaticReviewEnabled };
+  },
+  async readItem(id) {
+    const response = await fetch(`/api/confirmations/${encodeURIComponent(id)}`, { cache: "no-store" });
+    if (!response.ok) return null;
+    const result = await response.json();
+    return result.available === true ? result.item : null;
+  },
+  onResolved(owner) {
+    if (!closeConfirmationDialog(owner)) return false;
+    activeExternalConfirmation = null;
+    activeConfirmationKey = "";
+    invalidateConfirmationQueueSnapshot();
+    statusBanner.hidden = false;
+    statusBanner.textContent = "这项确认已由系统接管、处理或失效，旧弹窗已关闭。";
+    void refreshConfirmationQueue().catch(error => { statusBanner.textContent = error.message; });
+    return true;
+  },
+});
+
+const reconcileActiveInternalConfirmation = createInternalConfirmationReconciler({
+  getCurrent() {
+    const owner = confirmationDialogOwnership.current();
+    if (!confirmationDialog.open || !activeInternalAttention || owner === null) return null;
+    return { owner, key: activeConfirmationKey, item: activeInternalAttention,
+      requestSequence: lastAppliedConfirmationRequest,
+      submitting: confirmationDialogOwnership.ownsSubmission(owner) };
+  },
+  async readItem(id) {
+    const response = await fetch(`/api/attention/internal/${encodeURIComponent(id)}`, { cache: "no-store" });
+    if (!response.ok) return null;
+    return (await response.json()).item ?? null;
+  },
+  onResolved(owner) {
+    if (!closeConfirmationDialog(owner)) return false;
+    activeInternalAttention = null;
+    activeConfirmationKey = "";
+    invalidateConfirmationQueueSnapshot();
+    statusBanner.hidden = false;
+    statusBanner.textContent = "这项请示已处理或归档，旧弹窗已关闭。";
+    void refreshConfirmationQueue().catch(error => { statusBanner.textContent = error.message; });
+    return true;
+  },
+});
 
 function pendingConfirmations() {
   if (!confirmationQueueLoaded) return [];
@@ -4267,9 +4533,10 @@ function internalContextMarkup(context = []) {
 
 function showInternalAttention(entry, remaining) {
   const item = structuredClone(entry.item);
+  const display = internalAttentionDisplay(item);
   activeInternalAttention = item;
   activeExternalConfirmation = null;
-  const choices = (item.choices || [])
+  const choices = display.choices
     .map(
       (choice) => `
         <button type="button" data-internal-choice="${escapeHtml(choice.id)}">
@@ -4281,7 +4548,7 @@ function showInternalAttention(entry, remaining) {
   confirmationContent.innerHTML = `
     <article class="confirmation internal-attention">
       <p class="eyebrow">EMPLOYEE CONSULTATION / 还剩 ${remaining} 项（含当前项）</p>
-      <h2>${escapeHtml(item.question || "员工需要你做一个决定")}</h2>
+      <h2>${escapeHtml(display.question || "员工需要你做一个决定")}</h2>
       <p class="confirmation-reason">来自 ${escapeHtml(item.producer?.roleId || "orchestrator")} · 提交后写入本地台账，并唤醒原任务</p>
       ${internalContextMarkup(item.context)}
       ${choices ? `<div class="confirmation-actions internal-choice-actions">${choices}</div>` : ""}
@@ -4316,7 +4583,7 @@ async function submitInternalAttention(operation, answer) {
   const submissionOwner = beginConfirmationSubmission(setInternalButtonsDisabled);
   if (submissionOwner === null) return;
   try {
-    const response = await fetch(
+    const response = await postAttentionDuringFactRefresh(
       `/api/attention/internal/${encodeURIComponent(item.requestId)}/${operation}`,
       {
         method: "POST",
@@ -4330,7 +4597,15 @@ async function submitInternalAttention(operation, answer) {
           answer,
         }),
       },
+      {
+        isCurrent: () => confirmationDialogOwnership.ownsSubmission(submissionOwner),
+        onWaiting: () => {
+          statusBanner.hidden = false;
+          statusBanner.textContent = "正在核对最新事实，将自动重试提交这条请示…";
+        },
+      },
     );
+    if (response === null) return;
     if (response.status === 409) {
       if (!confirmationDialogOwnership.ownsSubmission(submissionOwner)) return;
       if (!closeConfirmationSubmission(submissionOwner)) return;
@@ -4339,33 +4614,16 @@ async function submitInternalAttention(operation, answer) {
       invalidateConfirmationQueueSnapshot();
       statusBanner.hidden = false;
       statusBanner.textContent = "员工请示内容已经变化，请查看最新问题后重新答复。";
-      await refreshConfirmationQueue({ showConfirmation: false });
+      try {
+        await refreshConfirmationQueue({ showConfirmation: false });
+      } catch (error) {
+        statusBanner.textContent += ` ${error.message}。页面会自动重试。`;
+      }
       queueMicrotask(showNextConfirmation);
       return;
     }
     if (!response.ok) throw new Error(`员工请示处理失败（${response.status}）`);
     await response.json();
-    if (!confirmationDialogOwnership.ownsSubmission(submissionOwner)) return;
-    if (operation === "later") {
-      rememberDeferredConfirmation(activeConfirmationKey);
-    }
-    if (!closeConfirmationSubmission(submissionOwner)) return;
-    activeInternalAttention = null;
-    activeConfirmationKey = "";
-    invalidateConfirmationQueueSnapshot();
-    if (operation === "later") {
-      await refreshAfterDeferral();
-    } else {
-      await refreshConfirmationQueue({ showConfirmation: false });
-    }
-    if (currentView === "work") await workView.load();
-    statusBanner.hidden = false;
-    statusBanner.textContent = operation === "answer"
-      ? `答复已写入本地台账，原任务将重新排队给 ${roleId} 继续处理；可在“主动工作台账”追踪。`
-      : operation === "reject"
-        ? "驳回已写入本地台账，原任务将转入“阻塞”；可在“主动工作台账”追踪。"
-        : "此项仍在待确认队列，本页暂不再弹出；可点击“重新查看稍后项”恢复。";
-    if (operation !== "later") queueMicrotask(showNextConfirmation);
   } catch (error) {
     if (!restoreConfirmationSubmission(
       submissionOwner,
@@ -4375,7 +4633,33 @@ async function submitInternalAttention(operation, answer) {
     }
     statusBanner.hidden = false;
     statusBanner.textContent = error.message;
+    return;
   }
+  if (!confirmationDialogOwnership.ownsSubmission(submissionOwner)) return;
+  if (operation === "later") rememberDeferredConfirmation(activeConfirmationKey);
+  else showQuestions([], item.requestId);
+  if (!closeConfirmationSubmission(submissionOwner)) return;
+  activeInternalAttention = null;
+  activeConfirmationKey = "";
+  invalidateConfirmationQueueSnapshot();
+  if (item.maintenanceCode) void loadMaintenanceAttention({ afterCurrent: true });
+  const completedMessage = operation === "answer"
+    ? `答复已写入本地台账，原任务将重新排队给 ${roleId} 继续处理；可在“主动工作台账”追踪。`
+    : operation === "reject"
+      ? "驳回已写入本地台账，原任务将转入“阻塞”；可在“主动工作台账”追踪。"
+      : "此项仍在待确认队列，本页暂不再弹出；可点击“重新查看稍后项”恢复。";
+  let refreshError = null;
+  try {
+    await refreshConfirmationQueue({ showConfirmation: false });
+    if (currentView === "work") await workView.load();
+  } catch (error) {
+    refreshError = error;
+  }
+  statusBanner.hidden = false;
+  statusBanner.textContent = refreshError
+    ? `${completedMessage} ${refreshError.message}。页面会自动重试。`
+    : completedMessage;
+  queueMicrotask(showNextConfirmation);
 }
 
 function handleInternalAttentionClick(event) {
@@ -4499,9 +4783,10 @@ async function showJobConfirmation(job) {
   throw new Error("这项作业尚未生成可确认内容");
 }
 
-function showNextConfirmation() {
+function showNextConfirmation(explicit = false) {
   const pending = pendingConfirmations();
-  showConfirmationEntry(pending[0], pending.length);
+  if (!explicit && pending[0]?.kind === "internal_request" && questions.length) return;
+  showConfirmationEntry(pending[0], pending[0]?.kind === "internal_request" ? questions.length || 1 : pending.length);
 }
 
 async function handleConfirmation(event) {
@@ -4597,9 +4882,10 @@ function externalConfirmationOutcomeMessage(item, result, operation) {
 function reviewHandoffStatusText(item) {
   const handoff = item?.reviewHandoff;
   if (!handoff) return "";
-  const person = handoff.selection.responsiblePerson?.login;
+  const person = handoff.assignedLogin || handoff.selection.responsiblePerson?.login;
   const destination = `${handoff.selection.workType}${person ? ` · @${person}` : ""}`;
   if (handoff.status === "completed") return `下一步已分配：${destination}；工作项 ${handoff.workItemId}。`;
+  if (handoff.status === "stale") return `交接已停止：PR 状态、Head 或分配策略已变化（${handoff.diagnosticCode}），请核对最新 PR。`;
   if (item.status !== "completed") return `已保存交接选择：${destination}；只有 GitHub Review 明确完成后才会分配。`;
   if (handoff.status === "retrying") return `交接待重试：${destination}（${handoff.diagnosticCode}）。服务端会继续恢复，不会重新发布 Review。`;
   return `交接已持久保存：${destination}；服务端正在分配，关闭页面不影响推进。可在确认历史查看结果。`;
@@ -4664,7 +4950,7 @@ async function handleExternalConfirmation(event) {
   const submissionOwner = beginExternalConfirmationSubmission(button, operation);
   if (submissionOwner === null) return;
   try {
-    const response = await fetch(
+    const response = await postAttentionDuringFactRefresh(
       `/api/confirmations/${encodeURIComponent(item.id)}/${operation}`,
       {
       method: "POST",
@@ -4690,7 +4976,15 @@ async function handleExternalConfirmation(event) {
           : {}),
       }),
       },
+      {
+        isCurrent: () => confirmationDialogOwnership.ownsSubmission(submissionOwner),
+        onWaiting: () => {
+          statusBanner.hidden = false;
+          statusBanner.textContent = "正在核对最新事实，确认请求将自动重试，请勿重复点击…";
+        },
+      },
     );
+    if (response === null) return;
     if (response.status === 409) {
       if (!confirmationDialogOwnership.ownsSubmission(submissionOwner)) return;
       invalidateConfirmationQueueSnapshot();
@@ -4698,16 +4992,21 @@ async function handleExternalConfirmation(event) {
       statusBanner.hidden = false;
       statusBanner.textContent = "确认内容或目标状态已经变化，请查看最新内容后重新确认。";
       try {
-        await refreshConfirmationQueue({ showConfirmation: false });
+        const applied = await refreshConfirmationQueue({ showConfirmation: false });
+        if (applied) queueMicrotask(showNextConfirmation);
+      } catch (error) {
+        statusBanner.textContent += ` ${error.message}。成功读取最新确认内容前不会再次弹出。`;
+        return;
+      }
+      try {
         if (item.kind === "local.configuration-activate") {
           await loadConfiguration();
         }
         const sequence = ++requestSequence;
         const nextDashboard = await fetchDashboard();
         if (nextDashboard) applyDashboard(nextDashboard, sequence);
-        queueMicrotask(showNextConfirmation);
       } catch (error) {
-        statusBanner.textContent = `${error.message}。成功读取最新确认内容前不会再次弹出。`;
+        statusBanner.textContent += ` ${error.message}。其他页面数据会自动重试。`;
       }
       return;
     }
@@ -4729,8 +5028,15 @@ async function handleExternalConfirmation(event) {
       (item.display?.payload?.action || item.action)?.type === "pull_request_review";
     invalidateConfirmationQueueSnapshot();
     if (!closeExternalConfirmation(submissionOwner)) return;
-    await load({ showConfirmation: false });
-    if (configurationCompleted) await loadConfiguration();
+    const loadResult = await load({ showConfirmation: false });
+    let refreshError = loadResult?.refreshError || null;
+    if (configurationCompleted) {
+      try {
+        await loadConfiguration();
+      } catch (error) {
+        refreshError ||= error;
+      }
+    }
     let outcomeMessage = externalConfirmationOutcomeMessage(
       item,
       confirmationResult,
@@ -4740,6 +5046,9 @@ async function handleExternalConfirmation(event) {
       outcomeMessage = `${outcomeMessage || "确认结果已记录。"} ${reviewHandoffStatusText(confirmationResult.item)}`;
     } else if (reviewPublished && !handoffWorkType) {
       outcomeMessage = "GitHub 已确认发布成功；你选择了不创建下一步任务。";
+    }
+    if (refreshError) {
+      outcomeMessage = `${outcomeMessage || "确认结果已记录。"} ${refreshError.message}。页面会自动重试。`;
     }
     if (outcomeMessage) {
       statusBanner.hidden = false;
@@ -4826,7 +5135,7 @@ function updateChrome() {
       : []),
   ];
   const brainLabel = brain.enabled
-    ? `${brain.provider || "AI"} / ${brain.model || "未配置模型"}`
+    ? `${brain.provider || "AI"} / ${brain.model || "未配置模型"}${brain.fallbackUsed ? `（已回退 ${brain.fallbackProvider || "本地模型"} / ${brain.fallbackModel || ""}）` : ""}`
     : "确定性规则";
   lastUpdated.textContent = `更新于 ${relativeTime(dashboard.meta.refreshedAt)} · ${dashboard.meta.durationMs} ms`;
   sourceHealth.classList.toggle("error", errors.length > 0);
@@ -4838,7 +5147,7 @@ function updateChrome() {
     </div>`;
   statusBanner.hidden = errors.length === 0;
   statusBanner.textContent = errors.length
-    ? `部分数据未能刷新：${errors.join("；")}`
+    ? `部分数据未能刷新：${summarizeDashboardErrors(errors).join("；")}`
       : "";
 }
 
@@ -5104,11 +5413,27 @@ function applyConfigurationState(
   return true;
 }
 
+async function loadQtUiInventory(sequence, signal) {
+  let inventory;
+  try {
+    const response = await configurationFetch("/api/qt-ui-inventory", { cache: "no-store", signal });
+    const data = response.ok ? await response.json() : null;
+    if (Array.isArray(data?.cases) && Array.isArray(data.requests)) inventory = data;
+  } catch {
+    // The script library still works on hosts without a desktop test worker.
+  }
+  if (signal.aborted || sequence !== configurationRequestSequence || currentView !== "automation-tests") return;
+  qtUiInventory = inventory;
+  const panel = content.querySelector(".qt-ui-inventory");
+  if (panel) panel.innerHTML = qtUiInventoryView(inventory);
+}
+
 async function loadConfiguration({ renderView = true } = {}) {
   const sequence = ++configurationRequestSequence;
   configurationAbortController?.abort();
   const controller = new AbortController();
   configurationAbortController = controller;
+  if (currentView === "automation-tests") void loadQtUiInventory(sequence, controller.signal);
   try {
     const response = await configurationFetch("/api/configuration", {
       cache: "no-store",
@@ -5206,7 +5531,7 @@ async function refreshConfirmationQueue({
   const applied = applyConfirmationQueue(nextState, sequence);
   if (applied && dashboard && renderView) render();
   if (applied) refreshLoadedConfirmationHistory();
-  if (showConfirmation) queueMicrotask(showNextConfirmation);
+  if (applied && showConfirmation) queueMicrotask(showNextConfirmation);
   return applied;
 }
 
@@ -5235,16 +5560,21 @@ async function restoreDeferredConfirmations() {
   deferredConfirmationStore.clear();
   if (dashboard && currentView === "employees") render();
   try {
-    await refreshConfirmationQueue({
+    const applied = await refreshConfirmationQueue({
       showConfirmation: false,
       sequence: restore.sequence,
     });
     const superseded = lastAppliedConfirmationRequest > restore.sequence;
+    if (!applied && !superseded) {
+      for (const key of restore.deferred) rememberDeferredConfirmation(key);
+      statusBanner.hidden = false;
+      statusBanner.textContent = "确认列表正在更新；稍后项已保留，请再次点击重新查看。";
+    }
     if (deferredConfirmationRestore === restore) {
       deferredConfirmationRestore = null;
       if (dashboard && currentView === "employees") render();
     }
-    if (!superseded) queueMicrotask(showNextConfirmation);
+    if (applied && !superseded) queueMicrotask(() => showNextConfirmation(true));
   } catch (error) {
     const superseded = lastAppliedConfirmationRequest > restore.sequence;
     if (!superseded) {
@@ -5270,6 +5600,22 @@ async function refreshAfterDeferral() {
 }
 
 async function load({ showConfirmation = true } = {}) {
+  if (lanReadOnly) {
+    const sequence = ++requestSequence;
+    try {
+      void loadEmployeeRoles();
+      const snapshot = await fetchDashboard();
+      if (snapshot) applyDashboard(snapshot, sequence);
+      else render();
+      if (currentView === "work") await workView.load();
+      if (currentView === "system") await loadSystemStatus();
+      if (currentView === "automation-tests") await loadConfiguration();
+    } catch {
+      statusBanner.hidden = false;
+      statusBanner.textContent = "局域网查看暂不可用，页面会自动重试。";
+    }
+    return;
+  }
   if (isConfigurationBackedView()) {
     try {
       await loadConfigurationBackedView({ showConfirmation });
@@ -5293,39 +5639,52 @@ async function load({ showConfirmation = true } = {}) {
       fetchDashboard(),
       fetchConfirmationQueue(),
     ]);
+    let currentConfirmationFailure = false;
     if (confirmationResult.status === "fulfilled") {
-      applyConfirmationQueue(confirmationResult.value, confirmationSequence);
-      if (showConfirmation) queueMicrotask(showNextConfirmation);
+      const applied = applyConfirmationQueue(
+        confirmationResult.value,
+        confirmationSequence,
+      );
+      if (applied && showConfirmation) queueMicrotask(showNextConfirmation);
     } else {
-      invalidateConfirmationQueueSnapshot();
+      currentConfirmationFailure = invalidateConfirmationQueueSnapshot(
+        confirmationSequence,
+      );
     }
     if (dashboardResult.status === "rejected") throw dashboardResult.reason;
+    const refreshError = currentConfirmationFailure
+      ? confirmationResult.reason
+      : null;
     if (!dashboardResult.value) {
       render();
       refreshLoadedConfirmationHistory();
-      if (confirmationResult.status === "rejected") {
+      if (confirmationResult.status === "rejected" && currentConfirmationFailure) {
         statusBanner.hidden = false;
         statusBanner.textContent =
           `${confirmationResult.reason.message}。主页面仍可使用，确认队列会自动重试。`;
       }
-      return;
+      return { refreshError };
     }
     applyDashboard(dashboardResult.value, sequence);
     if (currentView === "workflow") await workflowView.load();
     if (currentView === "work") await workView.load();
     refreshLoadedConfirmationHistory();
-    if (confirmationResult.status === "rejected") {
+    if (confirmationResult.status === "rejected" && currentConfirmationFailure) {
       statusBanner.hidden = false;
       statusBanner.textContent =
         `${confirmationResult.reason.message}。主页面仍可使用，确认队列会自动重试。`;
     }
+    return { refreshError };
   } catch (error) {
     statusBanner.hidden = false;
     statusBanner.textContent = `${error.message}。页面会自动重试。`;
+    return { refreshError: error };
   }
 }
 
 async function refresh() {
+  void taskRunsView.refresh();
+  if (lanReadOnly) return load();
   refreshButton.disabled = true;
   refreshButton.classList.add("loading");
   if (isConfigurationBackedView()) {
@@ -5377,7 +5736,8 @@ function activateView(view, { focusHeading = true } = {}) {
   document.querySelector(".nav-item[aria-current=page]")?.removeAttribute(
     "aria-current",
   );
-  const button = document.querySelector(`.nav-item[data-view="${view}"]`);
+  const section = view === "workflow" ? "configuration" : view === "newTask" ? "employees" : view;
+  const button = document.querySelector(`.nav-item[data-view="${section}"]`);
   button?.classList.add("active");
   button?.setAttribute("aria-current", "page");
   const navigation = button?.closest(".nav");
@@ -5391,7 +5751,16 @@ function activateView(view, { focusHeading = true } = {}) {
     });
   }
   currentView = view;
+  try { sessionStorage.setItem('mydashboard.active-view', view); } catch { /* Navigation works without browser storage. */ }
   render();
+  if (lanReadOnly) {
+    if (focusHeading) pageTitle.focus({ preventScroll: true });
+    if (view === "automation-tests") void loadConfiguration();
+    if (view === "work") void workView.load();
+    if (view === "system") void loadSystemStatus();
+    return;
+  }
+  if (currentView === "employees") void loadMaintenanceAttention();
   if (focusHeading) pageTitle.focus({ preventScroll: true });
   if (currentView === "configuration") {
     void loadConfiguration();
@@ -5434,6 +5803,10 @@ document.querySelectorAll(".nav-item").forEach((button) => {
 });
 
 refreshButton.addEventListener("click", refresh);
+replyInbox.addEventListener("click", openReply);
+content.addEventListener("click", openReply);
+dialogContent.addEventListener("click", openReply);
+publicationNotice.addEventListener("click", handleRoleWork);
 document.querySelector(".dialog-close").addEventListener("click", closeDetailDialog);
 confirmationCloseButton.addEventListener("click", async () => {
   if (confirmationCloseButton.disabled) return;
@@ -5470,6 +5843,7 @@ confirmationDialog.addEventListener("close", () => {
   confirmationCloseButton.disabled = false;
 });
 document.addEventListener("keydown", (event) => {
+  if (document.querySelector("dialog[open]")) return;
   if (event.target.closest?.("input, textarea, select, [contenteditable=true]")) return;
   if (/^[1-9]$/.test(event.key)) {
     document.querySelectorAll(".nav-item")[Number(event.key) - 1]?.click();
@@ -5485,5 +5859,9 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
+try {
+  if (sessionStorage.getItem('mydashboard.active-view') === 'workbench') activateView('workbench', {focusHeading: false});
+} catch { /* Browser storage is optional. */ }
+void taskRunsView.start();
 await load();
 setInterval(load, 60_000);

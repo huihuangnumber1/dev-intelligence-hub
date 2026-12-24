@@ -3,10 +3,14 @@ import { types as utilTypes } from "node:util";
 
 import {
   codeExecutionSourceWritablePaths,
+  conflictAllowsDeletion,
+  isHeadRepairExecutionSource,
   normalizeCodeExecutionSource,
 } from "./code-execution-source.js";
 import { digestValue } from "./code-executor-contract.js";
 import { normalizeChangePackageManifest } from "./change-package-contract.js";
+import { CodeExecutionPolicy } from "./code-execution-policy.js";
+import { executionIdentityFields, executionIdentityKeys, isExecutionIdentityProof } from "./test-runtime-identity.js";
 
 const SHA256 = /^[a-f0-9]{64}$/u;
 const GIT_OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
@@ -83,6 +87,9 @@ const RESOLUTION_KEYS = Object.freeze([
   "resolvedPaths",
   "resolvedPathsDigest",
   "finalTreeOid",
+]);
+const REVIEW_REPAIR_RESOLUTION_KEYS = Object.freeze([
+  "resolvedPaths", "resolvedPathsDigest", "finalTreeOid",
 ]);
 const COMMIT_KEYS = Object.freeze([
   "objectFormat",
@@ -330,12 +337,26 @@ function normalizeManifest(value) {
 
 function assertManifestResolvesCompleteSource(manifest, executionSource) {
   const expectedPaths = codeExecutionSourceWritablePaths(executionSource);
-  const modifiedPaths = manifest.changes.modified.map(({ path }) => path);
+  if (isHeadRepairExecutionSource(executionSource)) {
+    const policy = new CodeExecutionPolicy({ writablePaths: expectedPaths });
+    const changed = [...manifest.changes.created, ...manifest.changes.modified,
+      ...manifest.changes.deleted].map(({ path }) => policy.assertWritable(path));
+    if (manifest.changes.kept || changed.length === 0 || new Set(changed).size !== changed.length ||
+        manifest.workspace.sourceRevision === manifest.workspace.workspaceRevision ||
+        manifest.changes.modified.some(({ beforeSha256, blob }) => beforeSha256 === blob.sha256)) {
+      throw invalid("Review repair manifest 必须包含写范围内的真实变更");
+    }
+    return changed.sort(compareText);
+  }
+  const kept = manifest.changes.kept ?? [];
+  const choices = [...manifest.changes.deleted, ...kept];
+  const resolved = [...manifest.changes.modified, ...choices].map(({ path }) => path);
+  const unchanged = manifest.workspace.sourceRevision === manifest.workspace.workspaceRevision;
   if (
-    manifest.workspace.sourceRevision === manifest.workspace.workspaceRevision ||
+    unchanged !== (kept.length > 0 && kept.length === expectedPaths.length) ||
     manifest.changes.created.length !== 0 ||
-    manifest.changes.deleted.length !== 0 ||
-    !sameUniqueValues(modifiedPaths, expectedPaths) ||
+    choices.some(change => !conflictAllowsDeletion(executionSource, change.path)) ||
+    !sameUniqueValues(resolved, expectedPaths) ||
     manifest.changes.modified.some(
       ({ beforeSha256, blob }) => beforeSha256 === blob.sha256,
     )
@@ -363,7 +384,7 @@ function profileProjection(profile) {
     workspaceRevision: profile.workspaceRevision,
     actionId: profile.actionId,
     attemptNumber: profile.attemptNumber,
-    imageId: profile.imageId,
+    ...executionIdentityFields(profile),
     artifactsDigest: digestValue(profile.artifacts),
   };
 }
@@ -378,13 +399,16 @@ function testProjection(manifest) {
 }
 
 function messageFromBindings({
+  sourceKind = "conflict_preparation",
   executionSourceDigest,
   packageDigest,
   passedProfilesDigest,
   workspaceRevision,
 }) {
   return [
-    "MyDashboard controlled conflict resolution",
+    sourceKind === "ci_repair" ? "MyDashboard controlled CI repair" : sourceKind === "review_repair"
+      ? "MyDashboard controlled review repair"
+      : "MyDashboard controlled conflict resolution",
     "",
     `Execution-Source-Digest: ${executionSourceDigest}`,
     `Change-Package-Digest: ${packageDigest}`,
@@ -412,7 +436,9 @@ function creationBindings(executionSourceValue, manifestValue) {
     tests,
     workspace,
     resolvedPaths,
+    kept: manifest.changes.kept,
     message: messageFromBindings({
+      sourceKind: executionSource.kind,
       executionSourceDigest,
       packageDigest: packageEvidence.packageDigest,
       passedProfilesDigest: tests.passedProfilesDigest,
@@ -472,7 +498,12 @@ function normalizePackage(value) {
 }
 
 function normalizeProfile(value, workspaceRevision) {
-  const fields = exactObject(value, TEST_PROFILE_KEYS, "tests.profiles[]");
+  const fields = exactObject(value, [...TEST_PROFILE_KEYS.filter((key) => key !== "imageId"), ...executionIdentityKeys(value)], "tests.profiles[]");
+  const identityProof = Object.fromEntries(fields);
+  if (!isExecutionIdentityProof(identityProof, IMAGE_ID) ||
+    (identityProof.runtimeIdentity && identityProof.runtimeIdentity.actionId !== identityProof.actionId)) {
+    throw invalid("tests.profiles[] 执行身份无效");
+  }
   const profileWorkspaceRevision = sha256(
     fields.get("workspaceRevision"),
     "tests.profiles[].workspaceRevision",
@@ -497,12 +528,7 @@ function normalizeProfile(value, workspaceRevision) {
       fields.get("attemptNumber"),
       "tests.profiles[].attemptNumber",
     ),
-    imageId: boundedText(
-      fields.get("imageId"),
-      "tests.profiles[].imageId",
-      256,
-      IMAGE_ID,
-    ),
+    ...executionIdentityFields(identityProof),
     artifactsDigest: sha256(
       fields.get("artifactsDigest"),
       "tests.profiles[].artifactsDigest",
@@ -537,7 +563,7 @@ function normalizeTests(value, workspaceRevision) {
   };
 }
 
-function normalizeWorkspace(value) {
+function normalizeWorkspace(value, retentionOnly) {
   const fields = exactObject(value, WORKSPACE_KEYS, "workspace");
   const sourceRevision = sha256(
     fields.get("sourceRevision"),
@@ -547,8 +573,8 @@ function normalizeWorkspace(value) {
     fields.get("workspaceRevision"),
     "workspace.workspaceRevision",
   );
-  if (sourceRevision === workspaceRevision) {
-    throw invalid("受控 commit 必须包含已验证的 workspace 变化");
+  if ((sourceRevision === workspaceRevision) !== retentionOnly) {
+    throw invalid("工作区变化与冲突决策不一致");
   }
   return {
     id: boundedText(fields.get("id"), "workspace.id", 128, SAFE_ID),
@@ -569,7 +595,22 @@ function exactStringArray(value, expected, name) {
 }
 
 function normalizeResolution(value, executionSource) {
-  const fields = exactObject(value, RESOLUTION_KEYS, "resolution");
+  if (isHeadRepairExecutionSource(executionSource)) {
+    const fields = exactObject(value, REVIEW_REPAIR_RESOLUTION_KEYS, "resolution");
+    const policy = new CodeExecutionPolicy({ writablePaths: codeExecutionSourceWritablePaths(executionSource) });
+    const resolvedPaths = denseArray(fields.get("resolvedPaths"), 10_000, "resolution.resolvedPaths", { minimum: 1 })
+      .map((entry) => policy.assertWritable(entry));
+    if (resolvedPaths.some((entry, index) => index > 0 && compareText(resolvedPaths[index - 1], entry) >= 0) ||
+        fields.get("resolvedPathsDigest") !== digestValue(resolvedPaths)) {
+      throw invalid("Review repair resolution 路径或摘要无效");
+    }
+    return {
+      resolvedPaths,
+      resolvedPathsDigest: digestValue(resolvedPaths),
+      finalTreeOid: gitOid(fields.get("finalTreeOid"), executionSource.inputBinding.headRefOid.length, "resolution.finalTreeOid"),
+    };
+  }
+  const fields = exactObject(value, Object.hasOwn(value ?? {}, "kept") ? [...RESOLUTION_KEYS, "kept"] : RESOLUTION_KEYS, "resolution");
   const binding = executionSource.preparationBinding;
   const oidLength = executionSource.inputBinding.gitTarget.headRefOid.length;
   const resolvedPaths = exactStringArray(
@@ -582,11 +623,21 @@ function normalizeResolution(value, executionSource) {
     oidLength,
     "resolution.finalTreeOid",
   );
+  const kept = fields.has("kept") ? denseArray(fields.get("kept"), resolvedPaths.length, "resolution.kept", { minimum: 1 })
+    .map(entry => {
+      const data = exactObject(entry, ["path", "beforeSha256"], "resolution.kept[]");
+      const path = data.get("path");
+      if (typeof path !== "string" || !conflictAllowsDeletion(executionSource, path)) {
+        throw invalid("保留路径不属于修改/删除冲突");
+      }
+      return { path, beforeSha256: sha256(data.get("beforeSha256"), "resolution.kept[].beforeSha256") };
+    }) : [];
   if (
     fields.get("preparationId") !== binding.preparationId ||
     fields.get("resultTreeOid") !== binding.resultTreeOid ||
     fields.get("resolvedPathsDigest") !== digestValue(resolvedPaths) ||
-    finalTreeOid === binding.resultTreeOid
+    kept.some(({ path }, index) => index > 0 && compareText(kept[index - 1].path, path) >= 0) ||
+    (finalTreeOid === binding.resultTreeOid) !== (kept.length > 0 && kept.length === resolvedPaths.length)
   ) {
     throw invalid("resolution 与 executionSource 不一致");
   }
@@ -596,6 +647,7 @@ function normalizeResolution(value, executionSource) {
     resolvedPaths,
     resolvedPathsDigest: digestValue(resolvedPaths),
     finalTreeOid,
+    ...(kept.length ? { kept } : {}),
   };
 }
 
@@ -662,14 +714,15 @@ function normalizeCommit(value, {
   if (oidLength === undefined || target.headRefOid.length !== oidLength) {
     throw invalid("commit.objectFormat 与 Git target 不一致");
   }
-  const parents = denseArray(fields.get("parents"), 2, "commit.parents", {
-    minimum: 2,
+  const parentCount = isHeadRepairExecutionSource(executionSource) ? 1 : 2;
+  const parents = denseArray(fields.get("parents"), parentCount, "commit.parents", {
+    minimum: parentCount,
   }).map((parent, index) =>
     gitOid(parent, oidLength, `commit.parents[${index}]`));
   if (
     parents[0] !== target.headRefOid ||
-    parents[1] !== target.baseRefOid ||
-    parents[0] === parents[1]
+    (parentCount === 2 && (parents[1] !== target.baseRefOid ||
+      parents[0] === parents[1]))
   ) {
     throw invalid("commit.parents 必须按 Head、Base 顺序绑定 Git target");
   }
@@ -708,7 +761,7 @@ function evidenceCore(value) {
 function normalizeEvidenceDocument(value) {
   const fields = exactObject(value, EVIDENCE_KEYS, "controlled commit evidence");
   if (
-    fields.get("schemaVersion") !== 1 ||
+    ![1, 2].includes(fields.get("schemaVersion")) ||
     fields.get("kind") !== "controlled_git_commit"
   ) {
     throw invalid("controlled commit evidence kind 或 schemaVersion 无效");
@@ -722,14 +775,19 @@ function normalizeEvidenceDocument(value) {
     throw invalid("executionSourceDigest 与 executionSource 不一致");
   }
   const packageEvidence = normalizePackage(fields.get("package"));
-  const workspace = normalizeWorkspace(fields.get("workspace"));
-  const tests = normalizeTests(fields.get("tests"), workspace.workspaceRevision);
   const resolution = normalizeResolution(
     fields.get("resolution"),
     executionSource,
   );
+  const retentionOnly = resolution.kept?.length === resolution.resolvedPaths.length;
+  if (retentionOnly && packageEvidence.changeSetDigest !== digestValue({
+    created: [], modified: [], deleted: [], kept: resolution.kept,
+  })) throw invalid("保留决策与变更包摘要不一致");
+  const workspace = normalizeWorkspace(fields.get("workspace"), retentionOnly);
+  const tests = normalizeTests(fields.get("tests"), workspace.workspaceRevision);
   const createdAt = canonicalTimestamp(fields.get("createdAt"));
   const expectedMessageDigest = rawSha256(messageFromBindings({
+    sourceKind: executionSource.kind,
     executionSourceDigest,
     packageDigest: packageEvidence.packageDigest,
     passedProfilesDigest: tests.passedProfilesDigest,
@@ -742,7 +800,7 @@ function normalizeEvidenceDocument(value) {
     expectedMessageDigest,
   });
   const core = {
-    schemaVersion: 1,
+    schemaVersion: tests.profiles.some((profile) => profile.runtimeIdentity) ? 2 : 1,
     kind: "controlled_git_commit",
     executionSource,
     executionSourceDigest,
@@ -754,6 +812,7 @@ function normalizeEvidenceDocument(value) {
     createdAt,
   };
   const evidenceDigest = sha256(fields.get("evidenceDigest"), "evidenceDigest");
+  if (fields.get("schemaVersion") !== core.schemaVersion) throw invalid("controlled commit schemaVersion 与执行身份不一致");
   const evidenceId = boundedText(
     fields.get("evidenceId"),
     "evidenceId",
@@ -795,16 +854,20 @@ export function createControlledCommitEvidence(value) {
     );
     const resolution = normalizeResolution(
       {
-        preparationId:
+        ...(isHeadRepairExecutionSource(bindings.executionSource) ? {} : { preparationId:
           bindings.executionSource.preparationBinding.preparationId,
         resultTreeOid:
-          bindings.executionSource.preparationBinding.resultTreeOid,
+          bindings.executionSource.preparationBinding.resultTreeOid }),
         resolvedPaths: resolutionInput.get("resolvedPaths"),
         resolvedPathsDigest: digestValue(bindings.resolvedPaths),
         finalTreeOid: resolutionInput.get("finalTreeOid"),
+        ...(bindings.kept ? { kept: bindings.kept } : {}),
       },
       bindings.executionSource,
     );
+    if (!sameUniqueValues(resolution.resolvedPaths, bindings.resolvedPaths)) {
+      throw invalid("resolution 未绑定 manifest 真实变更路径");
+    }
     const createdAt = canonicalTimestamp(fields.get("createdAt"));
     const commit = normalizeCommit(fields.get("commit"), {
       executionSource: bindings.executionSource,
@@ -813,7 +876,7 @@ export function createControlledCommitEvidence(value) {
       expectedMessageDigest: rawSha256(bindings.message),
     });
     const core = {
-      schemaVersion: 1,
+      schemaVersion: bindings.tests.profiles.some((profile) => profile.runtimeIdentity) ? 2 : 1,
       kind: "controlled_git_commit",
       executionSource: bindings.executionSource,
       executionSourceDigest: bindings.executionSourceDigest,

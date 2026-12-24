@@ -1,3 +1,4 @@
+import { memoryAcknowledgement, projectMemory } from "./support/code-job-archive-fixture.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -12,6 +13,7 @@ import { normalizeConfirmationPlan } from "../src/domain/confirmation-contract.j
 import { createChangePackage } from "../src/domain/change-package-contract.js";
 import { createCodeJobRuntime } from "../src/code-job-runtime.js";
 import { OperationQueue } from "../src/lib/operation-queue.js";
+import { incompleteReadPauseReason } from '../src/services/code-job-read-recovery.js';
 
 class MemoryStore {
   constructor({ events = [], value = null } = {}) {
@@ -91,14 +93,6 @@ class FakeGuard {
   }
 }
 
-function deferred() {
-  let resolve;
-  const promise = new Promise((settle) => {
-    resolve = settle;
-  });
-  return { promise, resolve };
-}
-
 function grant() {
   return createCodeJobGrant({
     schemaVersion: 2,
@@ -131,8 +125,7 @@ function grant() {
   });
 }
 
-function envelope({ requestId = "approval-request-0001" } = {}) {
-  const sealedGrant = grant();
+function envelope({ requestId = "approval-request-0001", grant: sealedGrant = grant() } = {}) {
   const actor = {
     provider: "local-code",
     accountId: "controlled-code-executor",
@@ -182,25 +175,38 @@ async function runtimeFixture({
   guard = new FakeGuard(),
   executor,
   brainDirectory,
+  reviewRepairContextReader,
   workerFactory,
+  workerLimits,
   memoryReceiptVerifier,
   completedChangeExporter,
   changePackageProducer,
   changePackageReader,
+  changePackageFileReader,
+  ciMaterialSource,
+  ciMaterialContextSource,
+  packageReadAuthority,
   controlledCommitDelivery,
+  taskRuns,
+  automaticPauseRecovery,
+  clock = () => new Date("2026-08-02T06:00:01.000Z"),
 } = {}) {
   const runtime = await createCodeJobRuntime({
     store,
+    taskRuns,
+    automaticPauseRecovery,
     grantVerifier: { async verify(value) { return structuredClone(value); } },
     operationQueue: new OperationQueue(),
-    clock: () => new Date("2026-08-02T06:00:01.000Z"),
+    clock,
     createGuard({ name }) {
       guard.name = name;
       return guard;
     },
     ...(executor === undefined ? {} : { executor }),
     ...(brainDirectory === undefined ? {} : { brainDirectory }),
+    ...(reviewRepairContextReader === undefined ? {} : { reviewRepairContextReader }),
     ...(workerFactory === undefined ? {} : { workerFactory }),
+    ...(workerLimits === undefined ? {} : { workerLimits }),
     ...(memoryReceiptVerifier === undefined
       ? {}
       : { memoryReceiptVerifier }),
@@ -209,12 +215,67 @@ async function runtimeFixture({
       : { completedChangeExporter }),
     ...(changePackageProducer === undefined ? {} : { changePackageProducer }),
     ...(changePackageReader === undefined ? {} : { changePackageReader }),
+    ...(changePackageFileReader === undefined ? {} : { changePackageFileReader, packageReadAuthority }),
+    ...(ciMaterialSource === undefined ? {} : { ciMaterialSource }),
+    ...(ciMaterialContextSource === undefined ? {} : { ciMaterialContextSource }),
     ...(controlledCommitDelivery === undefined
       ? {}
       : { controlledCommitDelivery }),
   });
   return { runtime, store, guard };
 }
+
+test("runtime forwards the trusted own PR feedback reader to the worker", async () => {
+  const reader = { async read() { throw new Error("unused"); } };
+  let captured;
+  const { runtime } = await runtimeFixture({
+    executor: {}, brainDirectory: {}, reviewRepairContextReader: reader,
+    workerFactory(options) { captured = options; return { async runCycle() { return { selected: 0, outcomes: [] }; }, requestCancellation() { return false; } }; },
+  });
+  assert.equal(captured.reviewRepairContextReader, reader);
+  await runtime.close();
+});
+
+test('runtime forwards bounded worker concurrency without changing the shared cycle queue', async () => {
+  let captured;
+  const { runtime } = await runtimeFixture({ executor: {}, brainDirectory: {}, workerLimits: { concurrency: 2 },
+    workerFactory(options) { captured = options; return { async runCycle() { return { selected: 0, outcomes: [] }; }, requestCancellation() { return false; } }; },
+  });
+  try { assert.equal(captured.concurrency, 2); assert.ok(captured.operationQueue instanceof OperationQueue); }
+  finally { await runtime.close(); }
+});
+
+test('runtime constructs the optional sealed package reader from durable jobs and current workspace policy', async () => {
+  let captured, reads = 0;
+  const { runtime } = await runtimeFixture({ executor: {}, brainDirectory: {},
+    changePackageFileReader: { get() { reads++; throw new Error('Not admitted'); }, readFile() { reads++; throw new Error('Not admitted'); } },
+    packageReadAuthority: { workspaces: [{ id: 'dashboard', excludePaths: ['private'] }] },
+    workerFactory(options) { captured = options; return { async runCycle() { return { selected: 0, outcomes: [] }; }, requestCancellation() { return false; } }; },
+  });
+  try { assert.equal(typeof captured.packageReader.open, 'function'); assert.equal(reads, 0); }
+  finally { await runtime.close(); }
+  let legacy;
+  const old = await runtimeFixture({ executor: {}, brainDirectory: {}, workerFactory(options) { legacy = options;
+    return { async runCycle() { return { selected: 0, outcomes: [] }; }, requestCancellation() { return false; } }; } });
+  try { assert.equal(Object.hasOwn(legacy, 'packageReader'), false); }
+  finally { await old.runtime.close(); }
+});
+
+test('runtime constructs an optional CI reader without adding it to legacy callers', async () => {
+  let captured, fetches = 0;
+  const workerFactory = options => { captured = options; return { async runCycle() { return {}; }, requestCancellation() { return false; } }; };
+  let contexts = 0;
+  const { runtime } = await runtimeFixture({ executor: {}, brainDirectory: {}, workerFactory,
+    ciMaterialSource: { async readMaterial() { fetches++; throw new Error('not admitted'); } },
+    ciMaterialContextSource: { async read() { contexts++; return null; }, async verify() { return false; } } });
+  try { assert.equal(typeof captured.ciMaterialReader.open, 'function');
+    assert.equal(typeof captured.ciMaterialReader.openInspection, 'function');
+    assert.equal(fetches, 0); assert.equal(contexts, 0); }
+  finally { await runtime.close(); }
+  const old = await runtimeFixture({ executor: {}, brainDirectory: {}, workerFactory });
+  try { assert.equal(Object.hasOwn(captured, 'ciMaterialReader'), false); }
+  finally { await old.runtime.close(); }
+});
 
 test("runtime acquires and recovers before exposing local approval and reader ports", async () => {
   const events = [];
@@ -313,8 +374,8 @@ async function enqueueCompletedChangePackageDelivery(runtime, jobs) {
 }
 
 test("change-package delivery is atomically configured, narrow, and drained on close", async () => {
-  const entered = deferred();
-  const release = deferred();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
   let workerOptions;
   let manifest;
   const calls = [];
@@ -504,15 +565,7 @@ test("projection source is private, ordered, and bound to the memory verifier", 
   assert.equal(batch.items[0].kind, "paused");
   const event = batch.items[0];
   const record = normalizeMemoryRecord(memoryRecordForCodeJobEvent(event));
-  const request = {
-    sequence: event.sequence,
-    eventId: event.eventId,
-    eventDigest: event.eventDigest,
-    jobId: event.jobId,
-    sourceRecordDigest: event.sourceRecordDigest,
-    memoryRecordId: record.recordId,
-    memoryRecordDigest: record.contentDigest,
-  };
+  const request = memoryAcknowledgement(event);
 
   assert.deepEqual(await runtime.projectionSource.ack(request), {
     status: "applied",
@@ -615,8 +668,8 @@ test("close is idempotent and all ports fail closed afterwards", async () => {
 });
 
 test("worker cycles stay private and close drains the complete admitted cycle", async () => {
-  const entered = deferred();
-  const release = deferred();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
   let workerOptions;
   const { runtime, guard } = await runtimeFixture({
     executor: {},
@@ -682,14 +735,8 @@ test("aborting an archived evidence read releases runtime close and a recovered 
     expectedRevision: queued.revision,
     result: { code: "EVIDENCE_ARCHIVE_FIXTURE" },
   });
-  const memoryDigest = "9".repeat(64);
-  await jobStore.markMemoryProjected({
-    jobId: failed.job.jobId,
-    expectedRevision: failed.job.revision,
-    sourceRecordDigest: failed.job.recordDigest,
-    memoryRecordId: `memory-${memoryDigest}`,
-    memoryRecordDigest: memoryDigest,
-  });
+  await projectMemory(jobStore);
+  const projected = await jobStore.get(queued.jobId);
   await jobStore.compactTerminalPrefix({
     compactionId: "runtime-evidence-archive",
     expectedRevision: store.value.revision,
@@ -697,8 +744,8 @@ test("aborting an archived evidence read releases runtime close and a recovered 
     preArchiveDigest: store.value.archive.digest,
   });
 
-  store.blockArchiveRead = deferred();
-  store.archiveReadEntered = deferred();
+  store.blockArchiveRead = Promise.withResolvers();
+  store.archiveReadEntered = Promise.withResolvers();
   const controller = new AbortController();
   const evidenceRead = runtime.reader.readDeliveryEvidence({
     jobId: failed.job.jobId,
@@ -723,13 +770,13 @@ test("aborting an archived evidence read releases runtime close and a recovered 
   });
   assert.equal(retry.archived, true);
   assert.equal(retry.job.jobId, failed.job.jobId);
-  assert.equal(retry.job.memoryProjection.recordId, `memory-${memoryDigest}`);
+  assert.equal(retry.job.memoryProjection.recordId, projected.memoryProjection.recordId);
   await recovered.runtime.close();
 });
 
 test("pause control is admitted while a worker cycle is still running", async () => {
-  const entered = deferred();
-  const release = deferred();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
   const { runtime } = await runtimeFixture({
     executor: {},
     brainDirectory: {},
@@ -770,6 +817,24 @@ test("pause control is admitted while a worker cycle is still running", async ()
   assert.equal(paused.job.status, "paused");
 });
 
+test("a queued job remains readable after pause and resume advance its lifecycle timestamps", async () => {
+  let now = Date.parse("2026-08-02T06:00:01.000Z");
+  const { runtime } = await runtimeFixture({ clock: () => new Date(now) });
+  try {
+    const created = await runtime.confirmationExecutor.execute(envelope());
+    const queued = await runtime.reader.get(created.receipt.id);
+    now += 1_000;
+    const paused = await runtime.control.pause({ jobId: queued.jobId, expectedRevision: queued.revision, reason: "maintenance" });
+    now += 1_000;
+    const resumed = await runtime.control.resume({ jobId: queued.jobId, expectedRevision: paused.job.revision });
+    assert.equal(resumed.job.status, "queued");
+    assert.equal(resumed.job.createdAt, queued.createdAt);
+    assert.equal(resumed.job.updatedAt, new Date(now).toISOString());
+    assert.equal((await runtime.reader.get(queued.jobId)).status, "queued");
+    assert.equal((await runtime.reader.list({})).items[0].status, "queued");
+  } finally { await runtime.close(); }
+});
+
 test("control transitions share the worker session-transition lease", async () => {
   let workerOptions;
   const { runtime } = await runtimeFixture({
@@ -785,8 +850,8 @@ test("control transitions share the worker session-transition lease", async () =
   });
   const created = await runtime.confirmationExecutor.execute(envelope());
   const whileLeaseIsHeld = async (operation) => {
-    const entered = deferred();
-    const release = deferred();
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
     const held = workerOptions.sessionTransitionLease.run(async () => {
       entered.resolve();
       await release.promise;
@@ -828,6 +893,77 @@ test("control transitions share the worker session-transition lease", async () =
   assert.equal(Object.isFrozen(workerOptions.sessionTransitionLease), true);
   assert.equal("sessionTransitionLease" in runtime, false);
   await runtime.close();
+});
+
+test("automatic paused-job recovery remains available while the code worker is busy", async () => {
+  let jobs, selectedJob;
+  let releaseWorker, enteredWorker;
+  const heldWorker = new Promise(resolve => { releaseWorker = resolve; });
+  const entered = new Promise(resolve => { enteredWorker = resolve; });
+  const { runtime } = await runtimeFixture({
+    executor: {}, brainDirectory: {},
+    automaticPauseRecovery: { async canRecover(job) { assert.equal(job.jobId, selectedJob.jobId); return true; } },
+    taskRuns: { async get() { return { runId: 'settled-run', mode: 'active', active: false, pendingCommand: null, stopUnconfirmed: false,
+      receipt: { runId: 'settled-run', kind: 'code-job', taskId: selectedJob.jobId, roleId: 'developer', phase: 'failed',
+        stopConfirmed: true, outcomeCode: 'STRUCTURED_PROVIDER_RESPONSE_INVALID', session: { transport: 'app-server' },
+        modelStartedAt: selectedJob.createdAt, finishedAt: selectedJob.createdAt } }; } },
+    workerFactory(options) {
+      jobs = options.jobStore;
+      return { async runCycle() { enteredWorker(); await heldWorker; return {}; }, requestCancellation() {} };
+    },
+  });
+  let working;
+  try {
+    const created = await runtime.confirmationExecutor.execute(envelope());
+    selectedJob = await jobs.getForWorker(created.receipt.id);
+    const starting = await jobs.claimStarting({ jobId: selectedJob.jobId, expectedRevision: selectedJob.revision });
+    const active = await jobs.activate({ jobId: selectedJob.jobId, expectedRevision: starting.job.revision, workspaceRevision: '4'.repeat(64) });
+    await jobs.pause({ jobId: selectedJob.jobId, expectedRevision: active.job.revision, reason: '等待人工处理（STRUCTURED_PROVIDER_RESPONSE_INVALID）' });
+    working = runtime.worker.runCycle();
+    await entered;
+    assert.equal((await runtime.pauseRecovery.runCycle()).resumed, 1);
+    assert.equal((await runtime.reader.get(selectedJob.jobId)).status, 'active');
+    assert.deepEqual(Object.keys(runtime.pauseRecovery), ['runCycle']);
+    assert.equal(Object.isFrozen(runtime.pauseRecovery), true);
+    assert.equal((await runtime.pauseRecovery.runCycle()).scanned, 0);
+  } finally { releaseWorker(); await working; await runtime.close(); }
+});
+
+test('runtime resumes an authorized host read pause and supplies the same live recovery policy to its worker', async () => {
+  let jobs, selected, recoveryPort, enabled = true;
+  const policy = { async canRecover() { return false; }, async canReplanUnstartedWrite(job) {
+    assert.equal(job.jobId, selected.jobId); return enabled;
+  } };
+  const { runtime } = await runtimeFixture({ executor: {}, brainDirectory: {}, automaticPauseRecovery: policy,
+    taskRuns: { async get() { return { runId: 'older-stopped', mode: 'active', active: false, pendingCommand: null, stopUnconfirmed: false,
+      receipt: { runId: 'older-stopped', kind: 'code-job', taskId: selected.jobId, roleId: 'developer', phase: 'failed',
+        outcomeCode: 'STRUCTURED_PROVIDER_CANCELLED', stopConfirmed: true, registeredAt: selected.createdAt,
+        modelStartedAt: selected.createdAt, finishedAt: selected.createdAt } }; } },
+    workerFactory(options) { jobs = options.jobStore; recoveryPort = options.unstartedWriteRecovery;
+      return { async runCycle() { return {}; }, requestCancellation() {} }; },
+  });
+  try {
+    const { grantDigest, ...base } = grant();
+    const sealed = createCodeJobGrant({ ...base, operation: 'modify', writablePaths: ['src'],
+      allowedActions: [...CODE_JOB_ACTIONS_BY_OPERATION.modify] });
+    const created = await runtime.confirmationExecutor.execute(envelope({ grant: sealed }));
+    selected = await jobs.getForWorker(created.receipt.id);
+    selected = (await jobs.claimStarting({ jobId: selected.jobId, expectedRevision: selected.revision })).job;
+    selected = (await jobs.activate({ jobId: selected.jobId, expectedRevision: selected.revision, workspaceRevision: '4'.repeat(64) })).job;
+    selected = (await jobs.prepareAction({ jobId: selected.jobId, expectedRevision: selected.revision,
+      action: { type: 'write_text', actionId: 'old-unstarted', path: 'src/app.js', content: 'old candidate',
+        expectedWorkspaceRevision: '4'.repeat(64), expectedSha256: '5'.repeat(64) } })).job;
+    selected = (await jobs.pause({ jobId: selected.jobId, expectedRevision: selected.revision,
+      reason: incompleteReadPauseReason('src/app.js') })).job;
+    assert.equal((await runtime.pauseRecovery.runCycle()).resumed, 1);
+    const active = await jobs.getForWorker(selected.jobId);
+    assert.equal(active.status, 'active');
+    assert.equal(active.execution.pendingAction.actionId, 'old-unstarted');
+    assert.equal(await recoveryPort.canRecover(active), true);
+    enabled = false;
+    assert.equal(await recoveryPort.canRecover(active), false, 'worker eligibility is current, not captured at construction');
+    assert.deepEqual(Object.keys(runtime.pauseRecovery), ['runCycle']);
+  } finally { await runtime.close(); }
 });
 
 test("cancel persists before best-effort worker interruption and keeps it private", async () => {
@@ -878,9 +1014,44 @@ test("cancel persists before best-effort worker interruption and keeps it privat
   await runtime.close();
 });
 
+test("close owns admitted managed executions after their scheduling poll returns", async () => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const owned = [];
+  const { runtime, guard } = await runtimeFixture({
+    executor: {}, brainDirectory: {},
+    workerFactory() {
+      return {
+        async runCycle() {}, requestCancellation() {},
+        async runReady(_options, own) {
+          own(async () => { entered.resolve(); await release.promise; });
+          return { scheduled: 1 };
+        },
+      };
+    },
+  });
+  const owner = operation => {
+    const running = operation();
+    owned.push(running);
+    return running;
+  };
+  try {
+    assert.deepEqual(await runtime.worker.runReady({}, owner), { scheduled: 1 });
+    await entered.promise;
+    const closing = runtime.close();
+    await Promise.resolve();
+    assert.equal(guard.closeCount, 0);
+    await assert.rejects(runtime.worker.runReady({}, owner), error => error.code === "CODE_JOB_RUNTIME_CLOSED");
+    release.resolve();
+    await Promise.all(owned);
+    await closing;
+    assert.equal(guard.closeCount, 1);
+  } finally { release.resolve(); await Promise.allSettled(owned); await runtime.close(); }
+});
+
 test("close drains an admitted approval before releasing the process guard", async () => {
-  const enteredWrite = deferred();
-  const releaseWrite = deferred();
+  const enteredWrite = Promise.withResolvers();
+  const releaseWrite = Promise.withResolvers();
   class BlockingStore extends MemoryStore {
     async write(name, value) {
       enteredWrite.resolve();

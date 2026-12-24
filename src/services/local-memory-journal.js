@@ -1,3 +1,4 @@
+import { authorityLifecycleMemoryRecord } from "../domain/memory-authority-lifecycle.js";
 import { createHash } from "node:crypto";
 import { scheduler } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
@@ -934,6 +935,39 @@ function storedRecord(value) {
   return normalized;
 }
 
+function retireOrphanedUnboundConsultations(value) {
+  // Older window eviction dropped unbound consultation checkpoints without
+  // retiring their records. Preserve history and validate the full repaired state.
+  if (value?.schemaVersion !== 2 || value.lifecycleAuthority?.authorityProjection?.schemaVersion !== 4 ||
+      !Array.isArray(value.records)) return null;
+  const records = value.records.map(storedRecord).map(record =>
+    AUTHORITY_BOUND_PROJECTION_SOURCES.has(record.source.kind) ? projectionRecord(record) : record);
+  const active = new Set(value.lifecycleAuthority.authorityProjection.entries.map(entry => entry.recordId));
+  const superseded = new Set(records.flatMap(record => record.evidence
+    .filter(evidence => evidence.startsWith("supersedes:")).map(evidence => evidence.slice("supersedes:".length))));
+  const obsolete = [];
+  for (const record of records) {
+    if (record.source.kind !== "consultation-request" || active.has(record.recordId) || superseded.has(record.recordId)) continue;
+    const content = JSON.parse(record.content);
+    if (!isDeepStrictEqual(content.authority, { applies: false, current: true, bindingDigest: null, inputBinding: null })) continue;
+    obsolete.push(projectionRecord(normalizeMemoryRecord(authorityLifecycleMemoryRecord({
+      key: record.source.id, sourceKind: record.source.kind, recordId: record.recordId,
+      binding: null, occurredAt: record.occurredAt,
+    }))));
+  }
+  return obsolete.length === 0 ? null : { ...value, revision: value.revision + 1,
+    records: [...value.records, ...obsolete] };
+}
+
+function assertAuthorityProjectionRetirements(previous, next, records) {
+  const retained = new Set(next.entries.map(entry => entry.recordId));
+  const retired = new Set(records.flatMap(record => record.evidence
+    .filter(evidence => evidence.startsWith("supersedes:")).map(evidence => evidence.slice("supersedes:".length))));
+  if (previous.entries.some(entry => entry.current !== false && !retained.has(entry.recordId) && !retired.has(entry.recordId))) {
+    throw memoryError("MEMORY_LIFECYCLE_AUTHORITY_INVALID", "移除当前记忆投影必须记录失效凭证", 409);
+  }
+}
+
 function normalizeJournal(value, limits) {
   if (value === null) return emptyJournal();
   const schemaVersion = value?.schemaVersion;
@@ -1038,21 +1072,6 @@ export function normalizeMemoryAuthorityProjectionReferences(value, records) {
   );
   const recordsById = new Map(
     normalizedRecords.map((record) => [record.recordId, record]),
-  );
-  return structuredClone(normalizeAuthorityProjection(value, recordsById));
-}
-
-export function normalizeMemoryAuthorityProjectionState(
-  value,
-  journal,
-  options = {},
-) {
-  const normalizedJournal = normalizeJournal(
-    journal,
-    normalizeJournalLimits(options),
-  );
-  const recordsById = new Map(
-    normalizedJournal.records.map((record) => [record.recordId, record]),
   );
   return structuredClone(normalizeAuthorityProjection(value, recordsById));
 }
@@ -2118,14 +2137,15 @@ function prepareAuthorityProjectionCommit(
       409,
     );
   }
+  assertAuthorityProjectionRetirements(previous, projectionState, records);
   return { records, projectionState };
 }
 
-function applyMemoryAuthorityProjectionCandidateCore(
+export function applyMemoryAuthorityProjectionAdoptionCandidate(
   journal,
   value,
-  options,
   adoptedProjectionState,
+  options = {},
 ) {
   const limits = normalizeJournalLimits(options);
   const normalizedJournal = normalizeJournal(journal, limits);
@@ -2181,33 +2201,6 @@ function applyMemoryAuthorityProjectionCandidateCore(
     );
   }
   return normalizeJournal(prepared.journal, limits);
-}
-
-export function applyMemoryAuthorityProjectionCandidate(
-  journal,
-  value,
-  options = {},
-) {
-  return applyMemoryAuthorityProjectionCandidateCore(
-    journal,
-    value,
-    options,
-    null,
-  );
-}
-
-export function applyMemoryAuthorityProjectionAdoptionCandidate(
-  journal,
-  value,
-  adoptedProjectionState,
-  options = {},
-) {
-  return applyMemoryAuthorityProjectionCandidateCore(
-    journal,
-    value,
-    options,
-    adoptedProjectionState,
-  );
 }
 
 export class LocalMemoryJournal {
@@ -2270,7 +2263,17 @@ export class LocalMemoryJournal {
     this.#recovering ||= this.#operationQueue.enqueue(() =>
       this.#exclusiveLease.run(async () => {
         const stored = await this.#store.read(MEMORY_JOURNAL_KEY, null);
-        const journal = normalizeJournal(stored, this.#limits);
+        let journal;
+        try { journal = normalizeJournal(stored, this.#limits); }
+        catch (error) {
+          if (error?.code !== "MEMORY_JOURNAL_CORRUPTED") throw error;
+          try {
+            const recovered = retireOrphanedUnboundConsultations(stored);
+            if (recovered === null) throw error;
+            journal = normalizeJournal(recovered, this.#limits);
+          } catch { throw error; }
+          await this.#store.write(MEMORY_JOURNAL_KEY, journal);
+        }
         const built = buildIndex(journal.records, journal.revision);
         const storedIndex = await this.#store.read(MEMORY_INDEX_KEY, null);
         this.#journal = journal;
@@ -2328,6 +2331,12 @@ export class LocalMemoryJournal {
   }
 
   appendWorkItems(value) {
+    const work = this.#normalizeWorkItems(value);
+    return this.#operationQueue.enqueue(() => this.#exclusiveLease.run(() =>
+      this.#append(work.records, this.#workItemsAuthority(work))));
+  }
+
+  #normalizeWorkItems(value) {
     const includesGraphCheckpoint =
       value !== null &&
       typeof value === "object" &&
@@ -2383,56 +2392,58 @@ export class LocalMemoryJournal {
         409,
       );
     }
-    return this.#operationQueue.enqueue(() =>
-      this.#exclusiveLease.run(() => {
-        let authority = this.#journal.lifecycleAuthority;
-        if (includesGraphCheckpoint) {
-          if (
-            authority.graphCursor === 0 &&
-            authority.graphReceipts.length === 0
-          ) {
-            authority = {
-              ...authority,
-              baseCursor: graphCursor,
-              baseCheckpointDigest: graphCheckpointDigest,
-              graphCursor,
-              graphCheckpointDigest,
-            };
-          } else if (
-            authority.graphCursor !== graphCursor ||
-            authority.graphCheckpointDigest !== graphCheckpointDigest
-          ) {
-            throw memoryError(
-              "MEMORY_LIFECYCLE_AUTHORITY_CONFLICT",
-              "work item snapshot 与 graph checkpoint 不一致",
-              409,
-            );
-          }
-        }
-        const byId = new Map(
-          authority.workItemAttestations.map(
-            (entry) => [entry.recordId, entry],
-          ),
-        );
-        for (const attestation of attestations) {
-          const existing = byId.get(attestation.recordId);
-          if (existing !== undefined && !isDeepStrictEqual(existing, attestation)) {
-            throw memoryError(
-              "MEMORY_LIFECYCLE_AUTHORITY_CONFLICT",
-              "work item lifecycle attestation 冲突",
-              409,
-            );
-          }
-          byId.set(attestation.recordId, attestation);
-        }
-        return this.#append(records, {
+    return { includesGraphCheckpoint, records, attestations, graphCursor, graphCheckpointDigest,
+      ledgerRevision, authorityStateDigest };
+  }
+
+  #workItemsAuthority({ includesGraphCheckpoint, attestations, graphCursor, graphCheckpointDigest,
+    ledgerRevision, authorityStateDigest }) {
+    let authority = this.#journal.lifecycleAuthority;
+    if (includesGraphCheckpoint) {
+      if (
+        authority.graphCursor === 0 &&
+        authority.graphReceipts.length === 0
+      ) {
+        authority = {
           ...authority,
-          authorityStateDigest,
-          workLedgerRevision: ledgerRevision,
-          workItemAttestations: [...byId.values()],
-        });
-      }),
+          baseCursor: graphCursor,
+          baseCheckpointDigest: graphCheckpointDigest,
+          graphCursor,
+          graphCheckpointDigest,
+        };
+      } else if (
+        authority.graphCursor !== graphCursor ||
+        authority.graphCheckpointDigest !== graphCheckpointDigest
+      ) {
+        throw memoryError(
+          "MEMORY_LIFECYCLE_AUTHORITY_CONFLICT",
+          "work item snapshot 与 graph checkpoint 不一致",
+          409,
+        );
+      }
+    }
+    const byId = new Map(
+      authority.workItemAttestations.map(
+        (entry) => [entry.recordId, entry],
+      ),
     );
+    for (const attestation of attestations) {
+      const existing = byId.get(attestation.recordId);
+      if (existing !== undefined && !isDeepStrictEqual(existing, attestation)) {
+        throw memoryError(
+          "MEMORY_LIFECYCLE_AUTHORITY_CONFLICT",
+          "work item lifecycle attestation 冲突",
+          409,
+        );
+      }
+      byId.set(attestation.recordId, attestation);
+    }
+    return {
+      ...authority,
+      authorityStateDigest,
+      workLedgerRevision: ledgerRevision,
+      workItemAttestations: [...byId.values()],
+    };
   }
 
   appendGraphEvents(value) {
@@ -2535,6 +2546,20 @@ export class LocalMemoryJournal {
   }
 
   appendAuthorityProjection(value) {
+    return this.#appendAuthorityProjection(value, null);
+  }
+
+  appendCoherentAuthoritySnapshot(value) {
+    const input = exact(value, ['workItems', 'records', 'projectionState'], 'coherent authority snapshot');
+    if (!Object.hasOwn(input, 'workItems') || !Object.hasOwn(input, 'records') || !Object.hasOwn(input, 'projectionState')) {
+      throw memoryError('MEMORY_LIFECYCLE_AUTHORITY_INVALID', '完整权威快照字段缺失', 409);
+    }
+    const work = this.#normalizeWorkItems(input.workItems);
+    if (!work.includesGraphCheckpoint) throw memoryError('MEMORY_LIFECYCLE_AUTHORITY_INVALID', '完整权威快照必须绑定图检查点', 409);
+    return this.#appendAuthorityProjection({ records: input.records, projectionState: input.projectionState }, work);
+  }
+
+  #appendAuthorityProjection(value, work) {
     const input = exact(
       value,
       ["records", "projectionState"],
@@ -2558,7 +2583,16 @@ export class LocalMemoryJournal {
     const records = supplied.map(normalizeMemoryRecord).map(projectionRecord);
     return this.#operationQueue.enqueue(() =>
       this.#exclusiveLease.run(() => {
+        if (work !== null && work.ledgerRevision < this.#journal.lifecycleAuthority.workLedgerRevision) {
+          throw memoryError('MEMORY_LIFECYCLE_AUTHORITY_CONFLICT', '完整权威快照不能回退工作版本', 409);
+        }
+        if (work !== null && work.ledgerRevision === this.#journal.lifecycleAuthority.workLedgerRevision &&
+            work.authorityStateDigest !== this.#journal.lifecycleAuthority.authorityStateDigest) {
+          throw memoryError('MEMORY_LIFECYCLE_AUTHORITY_CONFLICT', '完整权威快照同版本摘要冲突', 409);
+        }
+        const authority = work === null ? this.#journal.lifecycleAuthority : this.#workItemsAuthority(work);
         const recordsById = new Map(this.#recordsById);
+        for (const record of work?.records ?? []) recordsById.set(record.recordId, record);
         for (const record of records) recordsById.set(record.recordId, record);
         let projectionState;
         try {
@@ -2574,7 +2608,11 @@ export class LocalMemoryJournal {
             cause,
           );
         }
-        const previous = this.#journal.lifecycleAuthority.authorityProjection;
+        if (work !== null && (projectionState.workLedgerRevision !== work.ledgerRevision ||
+            projectionState.authorityStateDigest !== work.authorityStateDigest)) {
+          throw memoryError('MEMORY_LIFECYCLE_AUTHORITY_CONFLICT', '完整权威快照版本不一致', 409);
+        }
+        const previous = authority.authorityProjection;
         const nextEntryByRecordId = new Map(
           projectionState.entries.map((entry) => [entry.recordId, entry]),
         );
@@ -2625,8 +2663,9 @@ export class LocalMemoryJournal {
             409,
           );
         }
-        return this.#append(records, {
-          ...this.#journal.lifecycleAuthority,
+        assertAuthorityProjectionRetirements(previous, projectionState, records);
+        return this.#append([...(work?.records ?? []), ...records], {
+          ...authority,
           authorityProjection: projectionState,
         });
       }),

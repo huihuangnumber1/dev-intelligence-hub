@@ -12,13 +12,27 @@ const historyDelayMs = 120;
 const unknownConfirmationDelayMs = 300;
 let appendFailuresRemaining = 1;
 let attentionFailuresRemaining = 0;
+let dashboardFailuresRemaining = 0;
+let externalConflictRemaining = 0;
+let externalFactRefreshRemaining = 0;
 let confirmationEnabled = false;
+let internalAttentionEnabled = false;
 let confirmationFixtureName = "active";
 let historyMutation = 0;
 let queueRevision = 1;
 let historyRequestCount = 0;
 let deferredRestoreRace = null;
+let queueLoadRace = null;
 const confirmationSubmissions = [];
+const internalSubmissions = [];
+const review = { status: "queued", statusReason: "review_progress", title: "Continue review" };
+const delivered = { status: "waiting_external", statusReason: "intent_delivered", title: "Await result" };
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((settle) => { resolve = settle; });
+  return { promise, resolve };
+}
 
 function json(response, status, value) {
   response.writeHead(status, {
@@ -194,6 +208,24 @@ const confirmationFixtures = Object.freeze({
       expectedHeadOid: "1".repeat(40),
     }),
   }),
+  code: Object.freeze({
+    kind: "local.code-job-create",
+    title: "Fixture 本地只读代码任务",
+    actionLabel: "确认并创建本地代码任务（不会立即执行）",
+    action: Object.freeze({
+      type: "create_code_job",
+      grant: Object.freeze({
+        repository: "fixture/repo",
+        workspaceId: "fixture-workspace",
+        operation: "inspect",
+        objective: "检查代码并输出依据",
+        acceptanceCriteria: ["给出可追溯的检查结果"],
+        writablePaths: [],
+        allowedActions: ["read_text", "complete"],
+        requiredProfiles: [],
+      }),
+    }),
+  }),
   unknown: Object.freeze({
     kind: "github.work-proposal-review",
     title: "Fixture 结果未知 Review",
@@ -253,6 +285,24 @@ function confirmationItem() {
 }
 
 function attentionFixture() {
+  if (internalAttentionEnabled) {
+    return {
+      available: true,
+      source: "internal_request",
+      pendingCount: 1,
+      externalEnabled: true,
+      externalQueueRevision: queueRevision,
+      item: {
+        requestId: `attention-${"a".repeat(64)}`,
+        revision: 1,
+        contentDigest: "b".repeat(64),
+        producer: { roleId: "orchestrator", workItemId: "work-local" },
+        question: "Who should own this work?",
+        context: [],
+        choices: [],
+      },
+    };
+  }
   if (confirmationEnabled) {
     return {
       available: true,
@@ -299,6 +349,11 @@ function createFixtureServer() {
     try {
       const url = new URL(request.url, "http://127.0.0.1");
       if (url.pathname === "/api/dashboard") {
+        if (dashboardFailuresRemaining > 0) {
+          dashboardFailuresRemaining -= 1;
+          json(response, 503, { error: "fixture dashboard failure" });
+          return;
+        }
         json(response, 200, dashboardFixture());
         return;
       }
@@ -320,8 +375,26 @@ function createFixtureServer() {
         json(response, 200, { ok: true });
         return;
       }
+      if (url.pathname === "/fixture/enable-internal") {
+        internalAttentionEnabled = true;
+        queueRevision += 1;
+        json(response, 200, { ok: true });
+        return;
+      }
       if (url.pathname === "/fixture/deferred-restore-race") {
         deferredRestoreRace = { requests: 0, releaseOlder: null };
+        json(response, 200, { ok: true });
+        return;
+      }
+      if (url.pathname === "/fixture/deferred-restore-issued-race") {
+        deferredRestoreRace = {
+          mode: "newer-in-flight-fails",
+          requests: 0,
+          olderSeen: deferred(),
+          newerSeen: deferred(),
+          releaseOlder: deferred(),
+          releaseNewer: deferred(),
+        };
         json(response, 200, { ok: true });
         return;
       }
@@ -336,22 +409,71 @@ function createFixtureServer() {
           json(response, 503, { error: "fixture attention failure" });
           return;
         }
+        if (queueLoadRace !== null) {
+          const race = queueLoadRace;
+          race.requests += 1;
+          if (race.requests === 1) {
+            const olderSnapshot = attentionFixture();
+            race.olderSeen.resolve();
+            await race.releaseOlder.promise;
+            if (race.olderStatus === 200) {
+              json(response, 200, olderSnapshot);
+            } else {
+              json(response, 503, { error: "older refresh failed" });
+            }
+            return;
+          }
+          if (race.requests === 2) {
+            race.newerSeen.resolve();
+            await race.releaseNewer.promise;
+            queueLoadRace = null;
+            json(response, 200, attentionFixture());
+            return;
+          }
+        }
         if (deferredRestoreRace !== null) {
-          deferredRestoreRace.requests += 1;
-          if (deferredRestoreRace.requests === 1) {
+          const race = deferredRestoreRace;
+          race.requests += 1;
+          if (race.mode === "newer-in-flight-fails") {
+            if (race.requests === 1) {
+              const olderSnapshot = attentionFixture();
+              race.olderSeen.resolve();
+              await race.releaseOlder.promise;
+              json(response, 200, olderSnapshot);
+              return;
+            }
+            race.newerSeen.resolve();
+            await race.releaseNewer.promise;
+            deferredRestoreRace = null;
+            json(response, 503, { error: "newer refresh failed" });
+            return;
+          }
+          if (race.requests === 1) {
             await new Promise((resolve) => {
-              deferredRestoreRace.releaseOlder = resolve;
+              race.releaseOlder = resolve;
             });
             json(response, 503, { error: "older restore failed" });
             return;
           }
-          const race = deferredRestoreRace;
           deferredRestoreRace = null;
           json(response, 200, attentionFixture());
           setTimeout(() => race.releaseOlder(), 300);
           return;
         }
         json(response, 200, attentionFixture());
+        return;
+      }
+      if (
+        request.method === "POST" &&
+        /^\/api\/attention\/internal\/attention-[a-f0-9]{64}\/(answer|reject)$/.test(url.pathname)
+      ) {
+        let body = "";
+        for await (const chunk of request) body += chunk;
+        internalSubmissions.push({ path: url.pathname, body: JSON.parse(body) });
+        internalAttentionEnabled = false;
+        attentionFailuresRemaining = 1;
+        queueRevision += 1;
+        json(response, 200, { accepted: true });
         return;
       }
       if (
@@ -366,6 +488,20 @@ function createFixtureServer() {
           path: url.pathname,
           body: JSON.parse(body),
         });
+        if (externalFactRefreshRemaining > 0) {
+          externalFactRefreshRemaining -= 1;
+          json(response, 503, {
+            code: "CONFIRMATION_FACTS_NOT_READY",
+            error: "fixture facts refreshing",
+          });
+          return;
+        }
+        if (externalConflictRemaining > 0) {
+          externalConflictRemaining -= 1;
+          dashboardFailuresRemaining = 1;
+          json(response, 409, { error: "fixture stale confirmation" });
+          return;
+        }
         confirmationEnabled = false;
         historyMutation += 1;
         queueRevision += 1;
@@ -393,7 +529,39 @@ function createFixtureServer() {
         return;
       }
       if (url.pathname === "/api/employees") {
-        json(response, 200, { items: [] });
+        json(response, 200, { items: [{
+          id: "pr-engineer", name: "PR 工程师", enabled: true, state: "idle",
+          workload: { counts: { queued: 1, waiting: 1 }, tasks: [review, delivered] },
+        }] });
+        return;
+      }
+      if (url.pathname === "/api/task-runs") {
+        json(response, 200, { enabled: true, items: [], held: [], recent: [{
+          kind: "work-item", taskId: "review", roleId: "pr-engineer", title: review.title,
+          phase: "completed", active: false, readOnly: true,
+          receipt: { outcomeCode: "NATIVE_INDEPENDENT_REVIEW_PROGRESS" },
+        }] });
+        return;
+      }
+      if (url.pathname === "/api/work/daily/items") {
+        json(response, 200, { items: [
+          { ...review, currentTarget: { type: "role", id: "pr-engineer" }, assignmentId: "PR #1" },
+          { status: "queued", statusReason: "issue_verification_failed", assignmentId: "Issue #2",
+            currentTarget: { type: "role", id: "developer" } },
+          ...["self_review", "publish", "review", "qa", "qa_incomplete", "repair", "done"].map(stage => ({
+            status: stage === "done" ? "completed" : stage === "repair" ? "queued" : "waiting_external",
+            statusReason: "issue_" + stage, assignmentId: "issue-" + stage, currentTarget: { type: "role", id: "developer" },
+          })),
+        ] });
+        return;
+      }
+      if (url.pathname === "/api/work/graph") {
+        json(response, 200, { schemaVersion: 2, totalTaskCount: 0, taskStates: [],
+          graph: { schemaVersion: 1, graphId: "fixture", revision: 0, tasks: [] } });
+        return;
+      }
+      if (["/api/work/daily/summary", "/api/work/timeline", "/api/code/jobs"].includes(url.pathname)) {
+        json(response, 200, { items: [], itemCounts: { queued: 2 } });
         return;
       }
       if (url.pathname === "/api/confirmations/history") {
@@ -451,8 +619,26 @@ try {
   await page.goto(`http://127.0.0.1:${address.port}`, {
     waitUntil: "networkidle",
   });
+  await page.locator('[data-view="workbench"]').click();
+  await page.locator(".task-run-row").getByText("审查进度已保存").waitFor();
+  await page.locator('[data-view="work"]').click();
+  await page.locator(".work-row").getByText("审查进度已保存").waitFor();
+  const failed = page.locator(".work-row").filter({ hasText: "自测未通过" });
+  assert.match(await failed.innerText(), /重新排队.*排查原因/u);
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.ok(await failed.evaluate(row => row.scrollWidth <= row.clientWidth));
+  for (const label of ["独立自审", "正在送审", "等待外审", "等待 QA", "QA 待补测", "正在返修", "QA 已通过"]) {
+    const row = page.locator(".work-row").filter({ hasText: label });
+    assert.equal(await row.count(), 1, label);
+    assert.ok(await row.evaluate(el => el.scrollWidth <= el.clientWidth), label);
+  }
+  await page.setViewportSize({ width: 1280, height: 900 });
   await page.locator('[data-view="employees"]').click();
   await page.locator(".confirmation-history-item").first().waitFor();
+  const workload = page.locator(".employee-role-workload");
+  assert.match(await workload.innerText(), /审查进度已保存/u);
+  assert.match(await workload.innerText(), /等待处理结果/u);
+  assert.equal(await workload.locator("[data-role-confirmations]").count(), 0);
 
   const initialHistoryRequestCount = historyRequestCount;
   const unchangedQueueRead = page.waitForResponse(
@@ -646,6 +832,39 @@ try {
       );
       await page.getByRole("button", { name: "稍后再看" }).click();
       await page.locator("#confirmation-dialog").waitFor({ state: "hidden" });
+
+      await page.evaluate(() =>
+        fetch("/fixture/deferred-restore-issued-race", { method: "POST" })
+      );
+      const issuedRace = deferredRestoreRace;
+      await page.locator("#confirmation-deferred-restore").click();
+      await issuedRace.olderSeen.promise;
+      await page.locator("#refresh-button").dispatchEvent("click");
+      await issuedRace.newerSeen.promise;
+      const olderRestored = page.waitForResponse((response) =>
+        new URL(response.url()).pathname === "/api/attention/next" &&
+        response.status() === 200
+      );
+      issuedRace.releaseOlder.resolve();
+      await olderRestored;
+      await page.getByText(/稍后项已保留，请再次点击重新查看/u).waitFor();
+      assert.equal(
+        await page.evaluate(
+          (storageKey) => sessionStorage.getItem(storageKey),
+          deferredConfirmationStorageKey,
+        ),
+        JSON.stringify([deferredKey]),
+      );
+      const newerFailed = page.waitForResponse((response) =>
+        new URL(response.url()).pathname === "/api/attention/next" &&
+        response.status() === 503
+      );
+      issuedRace.releaseNewer.resolve();
+      await newerFailed;
+      await page.locator("#confirmation-deferred-restore").click();
+      await page.locator("#confirmation-dialog[open]").waitFor();
+      await page.getByRole("button", { name: "稍后再看" }).click();
+      await page.locator("#confirmation-dialog").waitFor({ state: "hidden" });
     }
   }
 
@@ -659,12 +878,25 @@ try {
   assert.equal(await stableIdentity(page, liveRegion, "#confirmation-history-results"), true);
   assert.equal(await page.locator("#confirmation-history-status").inputValue(), "stale");
 
+  const refreshSubmissionStart = confirmationSubmissions.length;
+  externalFactRefreshRemaining = 1;
   await page.getByRole("button", { name: "确认发布并分配下一步" }).click();
+  await page.getByText("正在核对最新事实，确认请求将自动重试，请勿重复点击…", {
+    exact: true,
+  }).waitFor({ timeout: 3_000 });
+  assert.equal(await page.locator(".confirmation-actions").getAttribute("aria-busy"), "true");
+  assert.equal(await page.locator(".confirmation-close").isDisabled(), true);
+  assert.equal(await page.locator("#confirmation-dialog button:enabled").count(), 0);
+  assert.equal(historyMutation, 0);
   assert.equal(
     confirmationSubmissions.at(-1).path,
     "/api/confirmations/confirmation-active/approve",
   );
   await page.getByText(/GitHub 已确认发布成功/u).waitFor();
+  const refreshSubmissions = confirmationSubmissions.slice(refreshSubmissionStart);
+  assert.equal(refreshSubmissions.length, 2);
+  assert.deepEqual(refreshSubmissions[1], refreshSubmissions[0]);
+  assert.equal(historyMutation, 1);
   await page
     .locator(".confirmation-history-item strong")
     .filter({ hasText: "History mutation 1" })
@@ -673,6 +905,16 @@ try {
   assert.equal(await stableIdentity(page, form, "#confirmation-history-filter"), true);
   assert.equal(await stableIdentity(page, liveRegion, "#confirmation-history-results"), true);
   assert.equal(await page.locator("#confirmation-history-status").inputValue(), "stale");
+
+  await page.evaluate(() =>
+    fetch("/fixture/enable-confirmation?fixture=active", { method: "POST" })
+  );
+  await page.locator("#refresh-button").click();
+  await page.locator("#confirmation-dialog[open]").waitFor();
+  attentionFailuresRemaining = 1;
+  await page.getByRole("button", { name: "确认发布并分配下一步" }).click();
+  await page.getByText(/GitHub 已确认发布成功.*读取确认队列失败（503）/u).waitFor();
+  assert.equal(await page.locator("#confirmation-dialog[open]").count(), 0);
 
   await page.evaluate(() =>
     fetch("/fixture/enable-confirmation?fixture=failed", { method: "POST" })
@@ -716,6 +958,141 @@ try {
     confirmationSubmissions.at(-1).body.reason,
     "用户确认结果仍未知并封存，禁止重试",
   );
+
+  await page.evaluate(() =>
+    fetch("/fixture/enable-confirmation?fixture=active", { method: "POST" })
+  );
+  await page.locator("#refresh-button").click();
+  await page.locator("#confirmation-dialog[open]").waitFor();
+  externalConflictRemaining = 1;
+  externalFactRefreshRemaining = 1;
+  const conflictSubmissionStart = confirmationSubmissions.length;
+  const mutationsBeforeConflict = historyMutation;
+  await page.getByRole("button", { name: "确认发布并分配下一步" }).click();
+  await page.getByText(/确认内容或目标状态已经变化.*其他页面数据会自动重试/u).waitFor();
+  await page.locator("#confirmation-dialog[open]").waitFor();
+  const conflictSubmissions = confirmationSubmissions.slice(conflictSubmissionStart);
+  assert.equal(conflictSubmissions.length, 2);
+  assert.deepEqual(conflictSubmissions[1], conflictSubmissions[0]);
+  assert.equal(historyMutation, mutationsBeforeConflict);
+  await page.getByRole("button", { name: "确认发布并分配下一步" }).click();
+  await page.locator("#confirmation-dialog").waitFor({ state: "hidden" });
+  assert.notEqual(
+    confirmationSubmissions.at(-1).body.requestId,
+    conflictSubmissions[0].body.requestId,
+  );
+
+  for (const operation of ["answer", "reject"]) {
+    await page.evaluate(() => fetch("/fixture/enable-internal", { method: "POST" }));
+    await page.locator("#refresh-button").click();
+    await page.locator("#confirmation-dialog[open] .internal-attention").waitFor();
+    if (operation === "answer") {
+      await page.locator("#internal-answer-text").fill("Assign a configured owner");
+      await page.getByRole("button", { name: "提交文字答复" }).click();
+    } else {
+      await page.getByRole("button", { name: "驳回请示" }).click();
+    }
+    await page.locator("#confirmation-dialog").waitFor({ state: "hidden" });
+    await page.getByText(/已写入本地台账.*读取确认队列失败（503）/u).waitFor({ timeout: 3_000 });
+    assert.ok(internalSubmissions.at(-1).path.endsWith(`/${operation}`));
+  }
+
+  await page.evaluate(() => fetch("/fixture/enable-confirmation?fixture=active", { method: "POST" }));
+  queueLoadRace = {
+    requests: 0,
+    olderSeen: deferred(),
+    newerSeen: deferred(),
+    releaseOlder: deferred(),
+    releaseNewer: deferred(),
+  };
+  const race = queueLoadRace;
+  await page.locator("#refresh-button").dispatchEvent("click");
+  await race.olderSeen.promise;
+  await page.locator("#refresh-button").dispatchEvent("click");
+  await race.newerSeen.promise;
+  const olderFailure = page.waitForResponse((response) =>
+    new URL(response.url()).pathname === "/api/attention/next" && response.status() === 503
+  );
+  race.releaseOlder.resolve();
+  await olderFailure;
+  const newerSuccess = page.waitForResponse((response) =>
+    new URL(response.url()).pathname === "/api/attention/next" && response.status() === 200
+  );
+  race.releaseNewer.resolve();
+  await newerSuccess;
+  await page.locator("#confirmation-dialog[open]").waitFor({ timeout: 3_000 });
+  assert.match(await page.locator("#confirmation-dialog").textContent(), /Fixture confirmation/u);
+
+  // A successful older read must not open an obsolete item while a newer read
+  // is in flight. Once a dialog opens, later queue reads cannot replace it.
+  confirmationEnabled = false;
+  internalAttentionEnabled = false;
+  const racePage = await browser.newPage();
+  racePage.on("pageerror", (error) => pageErrors.push(error.message));
+  await racePage.goto(`http://127.0.0.1:${address.port}`, {
+    waitUntil: "networkidle",
+  });
+  confirmationEnabled = true;
+  confirmationFixtureName = "comment";
+  queueLoadRace = {
+    requests: 0,
+    olderStatus: 200,
+    olderSeen: deferred(),
+    newerSeen: deferred(),
+    releaseOlder: deferred(),
+    releaseNewer: deferred(),
+  };
+  const successRace = queueLoadRace;
+  await racePage.locator("#refresh-button").dispatchEvent("click");
+  await successRace.olderSeen.promise;
+  await racePage.evaluate(() => fetch("/fixture/enable-confirmation?fixture=active", { method: "POST" }));
+  await racePage.locator("#refresh-button").dispatchEvent("click");
+  await successRace.newerSeen.promise;
+  const olderSuccess = racePage.waitForResponse((response) =>
+    new URL(response.url()).pathname === "/api/attention/next" &&
+    response.status() === 200
+  );
+  successRace.releaseOlder.resolve();
+  await olderSuccess;
+  const currentSuccess = racePage.waitForResponse((response) =>
+    new URL(response.url()).pathname === "/api/attention/next" &&
+    response.status() === 200
+  );
+  successRace.releaseNewer.resolve();
+  await currentSuccess;
+  await racePage.locator("#confirmation-dialog[open]").waitFor({ timeout: 3_000 });
+  assert.match(
+    await racePage.locator("#confirmation-dialog").textContent(),
+    /Fixture confirmation/u,
+  );
+  await racePage.close();
+
+  // Local code authorization shares the same submission path as GitHub
+  // actions. A fact refresh must not require another click or create two jobs.
+  confirmationEnabled = true;
+  confirmationFixtureName = "code";
+  const codePage = await browser.newPage();
+  codePage.on("pageerror", (error) => pageErrors.push(error.message));
+  await codePage.goto(`http://127.0.0.1:${address.port}`, { waitUntil: "networkidle" });
+  await codePage.locator("#confirmation-dialog[open] .code-job-confirmation").waitFor();
+  const codeSubmissionStart = confirmationSubmissions.length;
+  const mutationsBeforeCode = historyMutation;
+  externalFactRefreshRemaining = 2;
+  await codePage.getByRole("button", {
+    name: "确认并创建本地代码任务（不会立即执行）",
+    exact: true,
+  }).click();
+  await codePage.getByText("正在核对最新事实，确认请求将自动重试，请勿重复点击…", {
+    exact: true,
+  }).waitFor();
+  await codePage.locator("#confirmation-dialog").waitFor({ state: "hidden" });
+  const codeSubmissions = confirmationSubmissions.slice(codeSubmissionStart);
+  assert.equal(codeSubmissions.length, 3);
+  assert.ok(codeSubmissions.every((entry) => entry.path === "/api/confirmations/confirmation-code/approve"));
+  assert.deepEqual(codeSubmissions[1], codeSubmissions[0]);
+  assert.deepEqual(codeSubmissions[2], codeSubmissions[0]);
+  assert.equal(historyMutation, mutationsBeforeCode + 1);
+  await codePage.close();
   assert.equal(pageErrors.length, 0, pageErrors.join("\n"));
 } finally {
   await browser.close();

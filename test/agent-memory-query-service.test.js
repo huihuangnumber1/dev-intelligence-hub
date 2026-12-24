@@ -75,11 +75,6 @@ function sourceRecord() {
   });
 }
 
-function rawRecord(record) {
-  const { recordId: _recordId, contentDigest: _contentDigest, ...raw } = record;
-  return clone(raw);
-}
-
 function stableValue(value) {
   if (Array.isArray(value)) return value.map(stableValue);
   if (value !== null && typeof value === "object") {

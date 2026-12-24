@@ -2,7 +2,7 @@ import {
   normalizeWorkGraphSnapshot,
   renderWorkGraph,
 } from "./work-graph-view.js";
-import { escapeHtml, relativeTime } from "./view-format.js";
+import { escapeHtml, relativeTime, workStatusPresentation } from "./view-format.js";
 import {
   githubWorkItemFromUrl,
   manualHistoricalWorkMarkup,
@@ -35,40 +35,9 @@ function initialState() {
 
 export const escapeWorkHtml = escapeHtml;
 
-function statusLabel(status) {
-  return {
-    queued: "待领取",
-    paused: "已暂停",
-    working: "判断中",
-    dispatch_pending: "等待派发",
-    waiting_user: "等待你答复",
-    waiting_condition: "等待条件",
-    waiting_external: "等待外部授权",
-    retry_wait: "等待重试",
-    completed: "已完成",
-    blocked: "已阻塞",
-    cancelled: "已取消",
-  }[status] || status || "未知";
-}
-
 function targetLabel(target = {}) {
   const type = { role: "岗位", person: "人员", node: "节点" }[target.type] || "目标";
   return `${type} · ${target.id || "未指定"}`;
-}
-
-function reviewStage(item) {
-  if (!["pr-engineer", "pr-reviewer"].includes(item?.currentTarget?.id)) return null;
-  return {
-    queued: ["第 1/5 步", "已分配，等待领取", "PR 工程师"],
-    working: ["第 2/5 步", "正在审查当前 Head", "PR 工程师"],
-    dispatch_pending: ["第 3/5 步", "正在生成 Review 建议", "系统"],
-    waiting_user: ["第 4/5 步", "等待你补充判断", "你"],
-    waiting_condition: ["第 4/5 步", "等待检查或外部条件", "条件满足后由 PR 工程师继续"],
-    waiting_external: ["第 4/5 步", "Review 建议已生成，等待你确认发布", "你"],
-    retry_wait: ["第 3/5 步", "等待自动重试", "PR 工程师"],
-    blocked: ["链路受阻", "需要处理阻塞原因", "你或任务负责人"],
-    completed: ["第 5/5 步", "Review 已发布或任务已完成", "下一棒岗位 / 合并负责人"],
-  }[item.status] || null;
 }
 
 function subjectLabel(item) {
@@ -345,8 +314,11 @@ function workRowProjection(value) {
     const event = workRowObjectFields(fields, "event");
     const subject = workRowObjectFields(event, "subject");
     const currentTarget = workRowObjectFields(fields, "currentTarget");
-    const decisionContext = workRowObjectFields(fields, "decisionContext");
+    const delivery = workRowObjectFields(fields, "issueDelivery");
     return {
+      noCodeChange: workRowPrimitive(delivery, "stage") === "repair" &&
+        String(workRowPrimitive(delivery, "feedback")).startsWith("没有代码变更 ·"),
+      itemId: workRowPrimitive(fields, "itemId"),
       assignmentId: workRowPrimitive(fields, "assignmentId"),
       status: workRowPrimitive(fields, "status"),
       kind: workRowPrimitive(fields, "kind"),
@@ -371,9 +343,6 @@ function workRowProjection(value) {
             id: workRowPrimitive(currentTarget, "id"),
           }
         : undefined,
-      decisionContext: decisionContext
-        ? { kind: workRowPrimitive(decisionContext, "kind") }
-        : undefined,
     };
   } catch {
     return {};
@@ -391,18 +360,22 @@ function itemRows(items, now, state) {
     item: workRowProjection(item),
   }));
   return `<div class="work-list">${rows.map(({ binding, item }) => {
-    const stage = reviewStage(item);
+    const status = workStatusPresentation(item.status, item.statusReason);
     return `
     <article class="work-row">
       <div class="work-row-heading">
         <strong>${escapeWorkHtml(subjectLabel(item))}</strong>
-        <span class="status-pill status-${escapeWorkHtml(item.status)}">${escapeWorkHtml(statusLabel(item.status))}</span>
+        <span class="status-pill status-${status.className}">${escapeWorkHtml(status.label)}</span>
       </div>
       <p>${escapeWorkHtml(targetLabel(item.currentTarget))}</p>
-      ${stage ? `<p class="work-row-stage"><strong>${escapeWorkHtml(stage[0])} · ${escapeWorkHtml(stage[1])}</strong><small>下一责任人：${escapeWorkHtml(stage[2])}</small></p>` : ""}
+      ${item.noCodeChange ? '<p class="work-row-stage">上一轮未生成代码变更，仍需修复。</p>' : ""}
+      ${status.next ? `<p class="work-row-stage">${escapeWorkHtml(status.next)}</p>` : ""}
+      ${item.status === "waiting_user" && item.itemId
+        ? `<button type="button" class="refresh-button" data-reply-work="${escapeWorkHtml(item.itemId)}" hidden>答复并继续</button>` : ""}
+      ${item.status === "waiting_external" && item.statusReason === "issue_publication_approval" && item.itemId
+        ? `<p>工作项 ID <code>${escapeWorkHtml(item.itemId)}</code></p>` : ""}
       <span>${escapeWorkHtml(item.event?.eventType || item.kind || "unknown")} · 尝试 ${escapeWorkHtml(item.attempt ?? 0)} 次 · ${relativeTime(item.updatedAt, now)}</span>
-      ${item.statusReason ? `<small>台账原因：${escapeWorkHtml(item.statusReason)}</small>` : ""}
-      ${item.decisionContext ? `<small>已绑定继续处理上下文 · ${escapeWorkHtml(item.decisionContext.kind || "context")}</small>` : ""}
+      ${!status.next && item.statusReason ? `<small>台账原因：${escapeWorkHtml(item.statusReason)}</small>` : ""}
       ${ownerDecisionRetryMarkup(binding, state)}
     </article>`;
   }).join("")}</div>`;
@@ -463,7 +436,7 @@ function codeJobStatusLabel(status) {
     paused: "已暂停",
     cancelling: "正在安全取消",
     cancelled: "已取消",
-    completed: "已完成",
+    completed: "本轮执行结束",
     failed: "执行失败",
     fenced: "安全隔离，等待核验",
     unknown: "状态待核验",
@@ -632,7 +605,9 @@ function manifestProfileMarkup(profiles, manifest) {
         <span>尝试 ${escapeWorkHtml(profile?.attemptNumber ?? "未知")}</span>
       </div>
       <dl class="detail-grid">
-        <dt>固定镜像</dt><dd><code>${escapeWorkHtml(profile?.imageId || "未知")}</code></dd>
+        ${profile?.runtimeIdentity?.kind === "windows-process"
+          ? `<dt>Windows 进程</dt><dd>${escapeWorkHtml(profile.runtimeIdentity.pid)} · ${escapeWorkHtml(profile.verificationKind === "build" ? "构建" : "测试")}</dd><dt>程序摘要</dt><dd><code>${escapeWorkHtml(profile.runtimeIdentity.executableSha256)}</code></dd>`
+          : `<dt>固定镜像</dt><dd><code>${escapeWorkHtml(profile?.imageId || "未知")}</code></dd>`}
         <dt>配置摘要</dt><dd><code>${escapeWorkHtml(profile?.configDigest || "未知")}</code></dd>
         <dt>工作区修订</dt><dd><code>${escapeWorkHtml(profile?.workspaceRevision || "未知")}</code></dd>
         <dt>执行动作</dt><dd>${escapeWorkHtml(profile?.actionId || "未知")}</dd>
@@ -981,7 +956,7 @@ function count(summary, status) {
   return Number(summary?.itemCounts?.[status]) || 0;
 }
 
-export function renderWorkView(state, { now = Date.now() } = {}) {
+export function renderWorkView(state, { now = Date.now(), readOnly = false } = {}) {
   if (!state.loaded) {
     return '<div class="empty">正在读取员工工作台账…</div>';
   }
@@ -1010,13 +985,16 @@ export function renderWorkView(state, { now = Date.now() } = {}) {
   const dailyScopeNote = dailyScope
     ? `<div class="work-daily-scope" role="note">
       <strong>日常范围</strong>
-      <span>最近 ${escapeWorkHtml(dailyScope.activeWindowDays)} 天自动任务 + 你人工加入的历史任务</span>
+      <span>已选 Issue、相关 PR 和手动任务。Issue 列表默认显示近 ${escapeWorkHtml(dailyScope.activeWindowDays)} 天的更新。</span>
       <small>${escapeWorkHtml(dailyScope.historyItems)} 条历史审计记录未计入当前工作量；完整记录仍保留在下方审计视图。</small>
     </div>`
     : "";
   return `
     ${dailyScopeNote}
-    ${manualHistoricalWorkMarkup(state.historicalWorkResult)}
+    ${readOnly ? "" : `<details${state.historicalWorkResult ? " open" : ""}>
+      <summary>通过 GitHub 链接添加任务</summary>
+      ${manualHistoricalWorkMarkup(state.historicalWorkResult)}
+    </details>`}
     <section class="work-summary" aria-label="主动工作循环状态">
       <div><span>待领取</span><strong>${count(summary, "queued")}</strong></div>
       <div><span>暂停</span><strong>${count(summary, "paused")}</strong></div>
@@ -1026,10 +1004,10 @@ export function renderWorkView(state, { now = Date.now() } = {}) {
       <div><span>完成</span><strong>${count(summary, "completed")}</strong></div>
       <div><span>取消</span><strong>${count(summary, "cancelled")}</strong></div>
     </section>
-    <div class="work-safeguards" role="note">
-      <span class="status-pill ${safeguards.prEmployeePaused ? "status-paused" : "status-working"}">PR 新循环：${safeguards.prEmployeePaused ? "暂停 / 旧员工独占" : "已启用"}</span>
-      <span class="status-pill ${safeguards.externalActionsEnabled ? "status-waiting_user" : "status-disabled"}">GitHub 外部写：${safeguards.externalActionsEnabled ? "逐项确认" : "关闭"}</span>
-      <small>模型只生成结构化判断；代码执行和外部写入不能绕过受控执行器与确认队列。</small>
+    ${readOnly ? "" : `<div class="work-safeguards" role="note">
+      <span class="status-pill ${safeguards.prEmployeePaused ? "status-paused" : "status-working"}">${safeguards.prEmployeePaused ? "PR 评审已暂停" : safeguards.automaticReviewEnabled ? "自动评审已开启" : "自动评审已关闭"}</span>
+      <span class="status-pill ${safeguards.automaticOwnPrRepairEnabled ? "status-working" : "status-disabled"}">我的 PR 自动修复${safeguards.automaticOwnPrRepairEnabled ? "已开启" : "已关闭"}</span>
+      <small>${safeguards.externalActionsEnabled ? "自动评审和修复不会自动合并 PR。" : "GitHub 写入已关闭。"}</small>
     </div>
     <details class="work-audit-graph">
       <summary>完整共享任务图（审计）</summary>
@@ -1038,7 +1016,7 @@ export function renderWorkView(state, { now = Date.now() } = {}) {
         error: state.graphError,
         snapshot: state.graphSnapshot,
       }, { now })}
-    </details>
+    </details>`}
     ${roleFilter}
     <div class="work-columns">
       <section class="section work-panel">
@@ -1076,6 +1054,7 @@ function errorMessage(error) {
 }
 
 export function createWorkView({
+  readOnly = false,
   fetchImpl = globalThis.fetch,
   onChange = () => {},
   onDetail = () => {},
@@ -1467,7 +1446,7 @@ export function createWorkView({
       fetchImpl("/api/work/timeline?limit=50&order=newest", { cache: "no-store" }),
     ]);
     const codeJobsPromise = readCodeJobs();
-    const graphPromise = readWorkGraph();
+    const graphPromise = readOnly ? { snapshot: null, error: "" } : readWorkGraph();
     try {
       const responses = await responsesPromise;
       const [summary, items, timeline] = await Promise.all([
@@ -1614,7 +1593,7 @@ export function createWorkView({
     needsLoad: () =>
       !state.loaded || Boolean(state.error) || Boolean(state.graphError),
     openCodeJob,
-    render: () => renderWorkView(state, { now: clock() }),
+    render: () => renderWorkView(state, { now: clock(), readOnly }),
     requestCodeJobChangePackageApply,
     retryDecisionExhaustion,
     setRoleFilter,

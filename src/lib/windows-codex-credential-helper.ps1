@@ -866,8 +866,21 @@ public static class MyDashboardCodexCredentialFile {
     out bool missing) {
     IntPtr nameBuffer = Marshal.StringToHGlobalUni(name);
     IntPtr unicodePointer = IntPtr.Zero;
+    IntPtr creationSecurity = IntPtr.Zero;
     missing = false;
     try {
+      // An elevated token may default to the Administrators group as owner.
+      // Set only the owner at creation. Inherit the verified parent ACL.
+      if (disposition == FILE_CREATE) {
+        RawSecurityDescriptor security;
+        using (var identity = WindowsIdentity.GetCurrent()) {
+          security = new RawSecurityDescriptor(ControlFlags.SelfRelative, identity.User, null, null, null);
+        }
+        byte[] descriptor = new byte[security.BinaryLength];
+        security.GetBinaryForm(descriptor, 0);
+        creationSecurity = Marshal.AllocHGlobal(descriptor.Length);
+        Marshal.Copy(descriptor, 0, creationSecurity, descriptor.Length);
+      }
       UNICODE_STRING unicode = new UNICODE_STRING {
         Length = checked((ushort)(name.Length * 2)),
         MaximumLength = checked((ushort)((name.Length + 1) * 2)),
@@ -880,7 +893,7 @@ public static class MyDashboardCodexCredentialFile {
         RootDirectory = directory.DangerousGetHandle(),
         ObjectName = unicodePointer,
         Attributes = OBJ_CASE_INSENSITIVE,
-        SecurityDescriptor = IntPtr.Zero,
+        SecurityDescriptor = creationSecurity,
         SecurityQualityOfService = IntPtr.Zero
       };
       IO_STATUS_BLOCK ioStatus = new IO_STATUS_BLOCK();
@@ -910,6 +923,7 @@ public static class MyDashboardCodexCredentialFile {
       }
       return child;
     } finally {
+      if (creationSecurity != IntPtr.Zero) Marshal.FreeHGlobal(creationSecurity);
       if (unicodePointer != IntPtr.Zero) Marshal.FreeHGlobal(unicodePointer);
       Marshal.FreeHGlobal(nameBuffer);
     }

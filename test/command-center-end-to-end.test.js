@@ -37,19 +37,6 @@ function guardFactory() {
   return new TestGuard();
 }
 
-function textResponse(value) {
-  return {
-    ok: true,
-    status: 200,
-    body: new ReadableStream({
-      start(controller) {
-        controller.enqueue(new TextEncoder().encode(JSON.stringify(value)));
-        controller.close();
-      },
-    }),
-  };
-}
-
 function decision(intent, summary = intent.summary) {
   return {
     schemaVersion: 1,
@@ -326,7 +313,7 @@ function createBrainFetch(state) {
       context: structuredClone(context),
     });
     const response = roleDecision(body.model, context, state);
-    return textResponse({ message: { content: JSON.stringify(response) } });
+    return Response.json({ message: { content: JSON.stringify(response) } });
   };
 }
 

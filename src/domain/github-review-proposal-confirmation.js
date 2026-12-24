@@ -4,8 +4,7 @@ import { normalizePullRequestExecutionBinding } from "./pull-request-execution-b
 import {
   assertWorkProposalAuthorityBinding,
   assertWorkProposalExactKeys,
-  normalizeBoundWorkProposal,
-  normalizeWorkProposalDigest,
+  normalizeStoredWorkProposal,
   workProposalError,
 } from "./work-proposal-contract.js";
 
@@ -50,39 +49,6 @@ function evidence(value) {
     throw invalid("payload.evidence 无效");
   }
   return value.map((entry) => text(entry, "payload.evidence", 2_048));
-}
-
-function normalizedStoredProposal(value) {
-  assertWorkProposalExactKeys(
-    value,
-    [
-      "proposalId",
-      "contentDigest",
-      "policyVersion",
-      "kind",
-      "requestedBy",
-      "source",
-      "binding",
-      "payload",
-    ],
-    invalid(),
-  );
-  const normalized = normalizeBoundWorkProposal({
-    proposalId: value.proposalId,
-    policyVersion: value.policyVersion,
-    kind: value.kind,
-    requestedBy: value.requestedBy,
-    source: value.source,
-    binding: value.binding,
-    payload: value.payload,
-  });
-  if (
-    normalizeWorkProposalDigest(value.contentDigest, invalid()) !==
-    normalized.contentDigest
-  ) {
-    throw invalid("工作提案摘要不匹配");
-  }
-  return normalized;
 }
 
 function queuePlan(value) {
@@ -137,7 +103,7 @@ export function createGitHubReviewProposalConfirmationPlan(
   ) {
     throw invalid("selfAuthored 无效");
   }
-  const proposal = normalizedStoredProposal(value);
+  const proposal = normalizeStoredWorkProposal(value, invalid(), invalid("工作提案摘要不匹配"));
   if (proposal.kind !== "github_review_proposal") {
     throw invalid("工作提案类型无效");
   }
@@ -292,4 +258,13 @@ export function createGitHubReviewProposalConfirmationPlan(
       },
     },
   });
+}
+
+
+// All historical proof consumers reconstruct the same supported plan variants.
+// These plans prove past publication only; they do not grant current authority.
+export function historicalGitHubReviewConfirmationPlans(proposal, actorAccountId) {
+  return [{}, { selfAuthored: true }, { legacySelfAuthored: true }, { legacyUnversionedSelfAuthored: true }]
+    .map(variant => normalizeConfirmationPlan(createGitHubReviewProposalConfirmationPlan(proposal,
+      { actorAccountId, legacyRecovery: true, ...variant })));
 }

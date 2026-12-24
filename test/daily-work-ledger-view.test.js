@@ -117,6 +117,16 @@ function ledgerFixture(items, { unstable = false } = {}) {
   };
 }
 
+test("daily view shows the inspection failure without changing the recovery state", async () => {
+  const item = assignment({ id: "issue-blocked", number: 71, subjectKind: "issue",
+    roleId: "developer", status: "blocked", statusReason: "intent_failed", eventType: "issue.updated" });
+  const ledger = ledgerFixture([item]);
+  ledger.readItemProgress = async ids => ids.map(itemId => ({ itemId, statusReason: "issue-code-target-missing" }));
+  const view = createDailyWorkLedgerView({ ledger, clock: () => new Date(NOW) });
+  assert.equal((await view.listItems()).items[0].statusReason, "issue-code-target-missing");
+  assert.equal(item.statusReason, "intent_failed");
+});
+
 function fixtureItems() {
   return [
     assignment({
@@ -311,6 +321,16 @@ test("daily role workloads count only actionable current tasks", async () => {
     repository: "acme/repo",
     number: 12,
   });
+});
+
+test("publication requests count even outside the three visible tasks", async () => {
+  const items = ["working", "working", "working", "waiting_external", "waiting_external"].map((status, index) =>
+    assignment({ id: "item-" + index, number: 20 + index, roleId: "developer", subjectKind: "issue",
+      eventType: "issue.updated", status, statusReason: index === 3 ? "issue_publication_approval" : null }));
+  const view = createDailyWorkLedgerView({ ledger: ledgerFixture(items), activeWindowDays: 14, clock: () => new Date(NOW) });
+  const [role] = (await view.getCurrentRoleWorkloads()).items;
+  assert.equal(role.pendingPublications, 1);
+  assert.ok(role.tasks.every(task => task.status === "working"));
 });
 
 test("daily item listing supports status, role and stable cursor filters", async () => {

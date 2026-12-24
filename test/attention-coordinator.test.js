@@ -26,6 +26,34 @@ function internalItem() {
   };
 }
 
+test("deferred questions remain reachable alongside later requests in the reply list", async () => {
+  const first = internalItem();
+  const second = { ...first, requestId: "attention-" + "c".repeat(64), revision: 3 };
+  const coordinator = new AttentionCoordinator({ internalInbox: {
+    next: () => assert.fail("expected one batch"), listQuestions: async () => [first, second],
+  } });
+  const deferred = [first, second].map(({ requestId, contentDigest }) => ({ requestId, contentDigest }));
+  const next = await coordinator.next({ internal: deferred.slice(0, 1) });
+  assert.equal(next.pendingCount, 2);
+  assert.deepEqual(next.item, second);
+  assert.deepEqual(next.questions, [first, second]);
+  const later = await coordinator.next({ internal: deferred });
+  assert.equal(later.item, null);
+  assert.deepEqual(later.questions, [first, second]);
+});
+
+test("automatic Review activity remains visible when no human confirmation is waiting", async () => {
+  const coordinator = new AttentionCoordinator({ externalQueue: { async next() {
+    return { queueRevision: 4, pendingCount: 0, item: null,
+      automaticReviewEnabled: true, systemManagedCount: 3 };
+  } } });
+  const next = await coordinator.next();
+  assert.equal(next.item, null);
+  assert.equal(next.pendingCount, 0);
+  assert.equal(next.systemManagedCount, 3);
+  assert.equal(next.automaticReviewEnabled, true);
+});
+
 test("external authorization stays first and storage/action ports remain separate", async () => {
   let internalReads = 0;
   const coordinator = new AttentionCoordinator({

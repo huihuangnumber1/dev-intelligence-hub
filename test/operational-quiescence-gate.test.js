@@ -5,18 +5,10 @@ import {
   OperationalQuiescenceGate,
 } from "../src/services/operational-quiescence-gate.js";
 
-function deferred() {
-  let resolve;
-  const promise = new Promise((resolvePromise) => {
-    resolve = resolvePromise;
-  });
-  return { promise, resolve };
-}
-
 test("quiescence closes synchronously, drains admitted work, and reopens by token", async () => {
   const gate = new OperationalQuiescenceGate();
-  const started = deferred();
-  const release = deferred();
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
   const operation = gate.run(async () => {
     started.resolve();
     await release.promise;
@@ -68,8 +60,8 @@ test("wrong tokens and overlapping maintenance never reopen the gate", async () 
 
 test("failed operations still release the drain barrier", async () => {
   const gate = new OperationalQuiescenceGate();
-  const started = deferred();
-  const release = deferred();
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
   const operation = gate.run(async () => {
     started.resolve();
     await release.promise;
@@ -88,8 +80,8 @@ test("a drain deadline fails maintenance and atomically reopens admission", {
   timeout: 1_000,
 }, async () => {
   const gate = new OperationalQuiescenceGate({ drainTimeoutMs: 20 });
-  const started = deferred();
-  const release = deferred();
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
   const operation = gate.run(async () => {
     started.resolve();
     await release.promise;

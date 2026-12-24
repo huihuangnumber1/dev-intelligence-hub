@@ -21,6 +21,7 @@ function emptyProjection(externalQueueRevision, externalEnabled) {
 export class AttentionCoordinator {
   #externalNext;
   #internalNext;
+  #listQuestions;
   #externalEnabled;
 
   constructor({ externalQueue = null, internalInbox = null } = {}) {
@@ -29,6 +30,7 @@ export class AttentionCoordinator {
     this.#externalEnabled = Boolean(external);
     this.#externalNext = external ? external.next.bind(external) : null;
     this.#internalNext = internal ? internal.next.bind(internal) : null;
+    this.#listQuestions = internal?.listQuestions?.bind(internal);
     Object.freeze(this);
   }
 
@@ -36,6 +38,10 @@ export class AttentionCoordinator {
     const hasOptions = options !== undefined;
     const deferred = normalizeUnifiedDeferredOptions(options);
     let externalQueueRevision = 0;
+    let automaticReviews = {};
+    // Deferral suppresses the popup, never the owner's explicit reply entry.
+    const questions = await this.#listQuestions?.();
+    const inbox = questions ? { questions } : {};
     if (this.#externalNext) {
       let external;
       if (hasOptions) {
@@ -46,6 +52,11 @@ export class AttentionCoordinator {
       externalQueueRevision = Number.isSafeInteger(external?.queueRevision)
         ? external.queueRevision
         : 0;
+      if (external?.automaticReviewEnabled === true) {
+        automaticReviews = { automaticReviewEnabled: true,
+          systemManagedCount: Number.isSafeInteger(external.systemManagedCount) && external.systemManagedCount >= 0
+            ? external.systemManagedCount : 0 };
+      }
       if (external?.item) {
         return structuredClone({
           available: true,
@@ -56,26 +67,33 @@ export class AttentionCoordinator {
           externalEnabled: true,
           externalQueueRevision,
           item: external.item,
+          ...inbox,
+          ...automaticReviews,
         });
       }
     }
 
     let internal = null;
-    if (this.#internalNext) {
+    if (questions) {
+      internal = questions.find(item => !deferred.internal.some(binding =>
+        binding.requestId === item.requestId && binding.contentDigest === item.contentDigest));
+    } else if (this.#internalNext) {
       internal = hasOptions
         ? await this.#internalNext({ deferred: deferred.internal })
         : await this.#internalNext();
     }
     if (!internal) {
-      return emptyProjection(externalQueueRevision, this.#externalEnabled);
+      return { ...emptyProjection(externalQueueRevision, this.#externalEnabled), ...automaticReviews, ...inbox };
     }
     return structuredClone({
       available: true,
       source: "internal_request",
-      pendingCount: 1,
+      pendingCount: questions?.length ?? 1,
       externalEnabled: this.#externalEnabled,
       externalQueueRevision,
       item: internal,
+      ...inbox,
+      ...automaticReviews,
     });
   }
 }

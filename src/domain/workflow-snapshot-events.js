@@ -40,9 +40,20 @@ const COMMON_FACT_FIELDS = Object.freeze([
   "isDraft",
   "headRefOid",
   "myReviewState",
+  "myLatestPublishedReviewAt",
   "myReviewCommitOid",
   "reviewFactsAvailable",
+  "reviewFeedbackAvailable",
+  "reviewFeedbackDigest",
+  "reviewFeedbackCount",
+  "reviewFeedbackAt",
   "inactiveDays",
+  "incomingReviewFactsAvailable",
+  "reviewRecipient",
+  "reviewReceivedAt",
+  "reviewReceivedFrom",
+  "reviewReceivedVia",
+  "reviewRequestEventId",
 ]);
 const ISSUE_FACT_FIELDS = Object.freeze([
   "commentsCount",
@@ -307,19 +318,24 @@ function deepFreeze(value) {
 
 export function projectWorkflowSnapshot(
   snapshot,
-  { issueActiveWindowDays } = {},
+  { issueActiveWindowDays, retainedIssues } = {},
 ) {
   const source = requireSnapshot(snapshot, "snapshot");
   const refreshedAt = requireTimestamp(source.refreshedAt);
   const activeWindowDays = requireIssueActiveWindowDays(issueActiveWindowDays);
   const issueCutoff = Date.parse(refreshedAt) - activeWindowDays * DAY_MS;
+  // The window limits discovery. Keep admitted Issues in the checkpoint so
+  // a later unassignment or closure remains observable, even after a restart.
+  const retained = new Set(retainedIssues?.items?.filter(item => item.kind === "issue").map(item => item.id));
   const items = source.items
     .filter(
       (item) =>
         plainObject(item) &&
         SOURCE_DEFINITIONS.some(({ kind }) => kind === item.kind) &&
-        !(item.kind === "pull_request" && item.actionState === "historical") &&
-        issueIsWithinActiveWindow(item, issueCutoff),
+        // Delegated repairs stay on the dashboard for QA handoff only.
+        !(item.kind === "pull_request" && (item.actionState === "historical" ||
+          item.reviewRepairProgress?.status === "handoff")) &&
+        (issueIsWithinActiveWindow(item, issueCutoff) || retained.has(item.id)),
     )
     .map(projectItem)
     .sort(compareItems);
@@ -380,6 +396,16 @@ function eventBase({ eventName, item, occurredAt, sourceScopeId, payload }) {
 
 function normalizedEvent(context) {
   return normalizeWorkflowEvent(eventBase(context));
+}
+
+// Only host-observed GitHub facts can bind a manual development request to delivery.
+export function selectedIssueObservation(snapshot, subject) {
+  if (!snapshot || !sourceIsHealthy(snapshot, "githubIssues")) return null;
+  const item = snapshot.items.find(entry => entry.kind === "issue" && entry.id === subject.id &&
+    entry.repo === subject.repository && entry.number === subject.number && entry.state === "open" &&
+    entry.relation === "assigned" && Number.isFinite(Date.parse(entry.updatedAt)));
+  return item ? normalizedEvent({ item, eventName: "observed", occurredAt: snapshot.refreshedAt,
+    sourceScopeId: "github-dashboard", payload: factsFor(item) }) : null;
 }
 
 function changeEvents(before, after, context) {
@@ -518,7 +544,7 @@ export function workflowEventsFromSnapshots(
     issueActiveWindowDays,
   } = {},
 ) {
-  const projectionOptions = { issueActiveWindowDays };
+  const projectionOptions = { issueActiveWindowDays, retainedIssues: previousSnapshot };
   const current = projectWorkflowSnapshot(currentSnapshot, projectionOptions);
   const previous =
     previousSnapshot === null || previousSnapshot === undefined

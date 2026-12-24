@@ -1,4 +1,4 @@
-import { escapeHtml as escapeGraphHtml, relativeTime } from "./view-format.js";
+import { escapeHtml as escapeGraphHtml, relativeTime, workStatusPresentation } from "./view-format.js";
 
 const MAX_TOTAL_GRAPH_TASKS = 5_000;
 const MAX_GRAPH_TASKS = 300;
@@ -13,20 +13,6 @@ const MAX_EVIDENCE_PER_DELIVERY = 32;
 const MAX_RENDERED_CRITERIA = 12;
 const MAX_RENDERED_DELIVERABLES = 16;
 const MAX_RENDERED_EVIDENCE = 4;
-
-const LEDGER_STATUS_LABELS = Object.freeze({
-  queued: "待领取",
-  paused: "已暂停",
-  working: "执行中",
-  dispatch_pending: "等待派发",
-  waiting_user: "等待你答复",
-  waiting_condition: "等待条件",
-  waiting_external: "等待外部授权",
-  retry_wait: "等待重试",
-  completed: "已完成",
-  blocked: "已阻塞",
-  cancelled: "已取消",
-});
 
 const DELIVERY_STATUS_LABELS = Object.freeze({
   submitted: "待审核",
@@ -466,28 +452,6 @@ function responsibilityLabel(responsibility) {
   return `${type} · ${responsibility.id}`;
 }
 
-function statusPresentation(ledgerStatus, statusReason = null) {
-  if (
-    ledgerStatus === "waiting_external" &&
-    statusReason === "delivery_submitted"
-  ) {
-    return {
-      className: ledgerStatus,
-      label: "等待交付审核",
-    };
-  }
-  if (Object.hasOwn(LEDGER_STATUS_LABELS, ledgerStatus)) {
-    return {
-      className: ledgerStatus,
-      label: LEDGER_STATUS_LABELS[ledgerStatus],
-    };
-  }
-  return {
-    className: "unknown",
-    label: `未知状态 · ${ledgerStatus}`,
-  };
-}
-
 function taskTitle(task, state) {
   return state.work.title || task.taskId;
 }
@@ -498,7 +462,7 @@ function taskReference(taskId, taskById, stateById) {
   return {
     id: taskId,
     title: taskTitle(task, state),
-    status: statusPresentation(state.ledgerStatus, state.statusReason),
+    status: workStatusPresentation(state.ledgerStatus, state.statusReason),
   };
 }
 
@@ -596,7 +560,7 @@ function acceptanceMarkup(task) {
 
 function taskMarkup(task, childrenByParent, taskById, stateById, now) {
   const state = stateById.get(task.taskId);
-  const status = statusPresentation(state.ledgerStatus, state.statusReason);
+  const status = workStatusPresentation(state.ledgerStatus, state.statusReason);
   const parent = task.parentTaskId === null
     ? null
     : taskReference(task.parentTaskId, taskById, stateById);
@@ -617,7 +581,7 @@ function taskMarkup(task, childrenByParent, taskById, stateById, now) {
         <span><b>任务 ID</b><code>${escapeGraphHtml(task.taskId)}</code></span>
         <span><b>更新</b>${relativeTime(state.updatedAt, now)}</span>
       </div>
-      ${state.statusReason ? `<small class="work-graph-reason">${escapeGraphHtml(state.statusReason)}</small>` : ""}
+      ${state.statusReason ? `<small class="work-graph-reason">${escapeGraphHtml(status.next || state.statusReason)}</small>` : ""}
       ${dependencyMarkup(task, taskById, stateById)}
       ${acceptanceMarkup(task)}
     </article>

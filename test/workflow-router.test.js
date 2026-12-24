@@ -70,6 +70,15 @@ function route(rules, options = {}) {
   });
 }
 
+test("the example routes new Issues directly to development and PRs to independent review when enabled", () => {
+  const { workflowRouting } = JSON.parse(readFileSync(new URL("../config.example.json", import.meta.url), "utf8"));
+  assert.equal(workflowRouting.enabled, false);
+  for (const [eventType, id] of [["issue.created", "developer"], ["issue.updated", "developer"], ["pull_request.created", "pr-engineer"]]) {
+    const result = routeWorkflowEvent({ event: workflowEvent({ eventType }), config: { ...workflowRouting, enabled: true } });
+    assert.deepEqual(result.assignments.map(item => item.target), [{ type: "role", id }]);
+  }
+});
+
 test("normalizes a strict routing definition without retaining caller objects", () => {
   const definition = config([rule()]);
   const normalized = normalizeWorkflowRoutingConfig(definition);

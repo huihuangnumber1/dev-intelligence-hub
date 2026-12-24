@@ -248,13 +248,3 @@ export function pullRequestGitTargetFromEvent(event) {
     ...fields,
   });
 }
-
-export function pullRequestGitTargetMatchesEvent(target, event) {
-  let observed;
-  try {
-    observed = pullRequestGitTargetFromEvent(event);
-  } catch {
-    return false;
-  }
-  return observed !== null && samePullRequestGitTarget(target, observed);
-}

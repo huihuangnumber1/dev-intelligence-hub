@@ -12,7 +12,6 @@ import {
 } from "../src/domain/pull-request-external-action.js";
 import { normalizeBoundWorkProposal } from "../src/domain/work-proposal-contract.js";
 import {
-  EXTERNAL_ACTION_CREATED_AT as CREATED_AT,
   externalActionControlledCommit as controlledCommitEvidence,
   externalActionOid as oid,
   pullRequestExternalActionBinding as inputBinding,
@@ -71,6 +70,18 @@ test("creates separately approved, fully displayed plans for every PR action", (
     JSON.stringify(plans[3].display.payload),
     new RegExp(actions[3].controlledCommitEvidence.evidenceId),
   );
+});
+
+test("review repair original-branch push accepts only its exact single-parent evidence", () => {
+  const binding = inputBinding();
+  const evidence = controlledCommitEvidence(binding, { reviewRepair: true });
+  const plan = planFor({ type: "push", controlledCommitEvidence: evidence }, { binding });
+  assert.deepEqual(plan.action.controlledCommitEvidence.commit.parents, [binding.headRefOid]);
+  assert.equal(plan.action.remote.refName, binding.gitTarget.headRefName);
+  assert.deepEqual(normalizePullRequestExternalActionEnvelope(executionEnvelope(plan)).action, plan.action);
+  assert.throws(() => planFor({ type: "push", controlledCommitEvidence: evidence }, {
+    binding: inputBinding({ inputRevision: binding.inputRevision + 1 }),
+  }));
 });
 
 test("generic Review keeps the existing work-proposal Review execution contract", () => {

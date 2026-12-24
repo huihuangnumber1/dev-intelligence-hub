@@ -130,7 +130,10 @@ function oid(value, length, error) {
 
 function normalizeConflicts(value, error) {
   const conflicts = denseArray(value, error).map((entry) => {
-    const fields = exact(entry, ["path", "mode"], error);
+    const fields = new Map(dataEntries(entry, error));
+    const missing = fields.has("absent");
+    if (fields.size !== (missing ? 3 : 2) ||
+        (missing && !["ancestor", "head", "base"].includes(fields.get("absent")))) throw error;
     let conflictPath;
     try {
       conflictPath = CONFLICT_PATH_POLICY.assertAccessible(fields.get("path"));
@@ -143,7 +146,7 @@ function normalizeConflicts(value, error) {
     ) {
       throw error;
     }
-    return { path: conflictPath, mode: "100644" };
+    return { path: conflictPath, mode: "100644", ...(missing ? { absent: fields.get("absent") } : {}) };
   });
   let previousPath = null;
   const portablePaths = new Set();

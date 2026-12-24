@@ -29,14 +29,6 @@ function fileError(code) {
   });
 }
 
-function deferred() {
-  let resolve;
-  const promise = new Promise((resolvePromise) => {
-    resolve = resolvePromise;
-  });
-  return { promise, resolve };
-}
-
 test("write retries a transient atomic replace without exposing temporary files", async (t) => {
   const root = await fixture(t);
   const delays = [];
@@ -99,8 +91,8 @@ test("write preserves the original rename error and removes an abandoned tempora
 test("a same-key write waits for an active read before replacing its state", async (t) => {
   const root = await fixture(t);
   await new StateStore(root).write("runtime", { revision: 1 });
-  const readStarted = deferred();
-  const releaseRead = deferred();
+  const readStarted = Promise.withResolvers();
+  const releaseRead = Promise.withResolvers();
   let blockNextRead = true;
   let writeStarted = false;
   let renameAttempts = 0;

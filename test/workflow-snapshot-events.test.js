@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { normalizeStoredWorkflowEvent } from "../src/domain/workflow-events.js";
 import {
   projectWorkflowSnapshot,
   workflowEventsFromSnapshots,
@@ -77,6 +78,51 @@ function snapshot(items, overrides = {}) {
 function eventTypes(events) {
   return events.map((event) => `${event.subject.id}:${event.eventType}`);
 }
+
+test("delegating a repair exits automatic work once without reentry on refresh or restart", () => {
+  const own = pullRequest(12, { author: "local-owner", relation: "authored" });
+  const delegated = snapshot([{ ...own, assignees: ["reviewer"], actionState: "waiting_other",
+    nextAction: "wait_assignee", reviewRepairProgress: { status: "handoff", headRefOid: own.headRefOid } }]);
+  const types = (before, after) => workflowEventsFromSnapshots(before, after).map(event => event.eventType);
+  assert.deepEqual(types(snapshot([own]), delegated), ["pull_request.left_scope"]);
+  assert.deepEqual(types(null, delegated), []);
+  assert.deepEqual(types(projectWorkflowSnapshot(delegated), delegated), []);
+  assert.deepEqual(types(delegated, snapshot([own])), ["pull_request.created"]);
+});
+
+test("incoming review receipt facts survive snapshot routing and stored event validation", () => {
+  const receipt = {
+    incomingReviewFactsAvailable: true,
+    reviewRecipient: "local-owner",
+    reviewReceivedAt: "2026-08-02T01:30:00Z",
+    reviewReceivedFrom: "alice",
+    reviewReceivedVia: "assignee",
+    reviewRequestEventId: "AE_node_1",
+    myLatestPublishedReviewAt: "2026-08-01T09:30:00Z",
+  };
+  const events = workflowEventsFromSnapshots(snapshot([pullRequest(1)]), snapshot([pullRequest(1, receipt)]));
+  assert.ok(events.length > 0);
+  for (const event of events) {
+    assert.deepEqual(normalizeStoredWorkflowEvent(event), event);
+    for (const [key, value] of Object.entries(receipt)) assert.equal(event.payload[key], value);
+  }
+  assert.throws(() => workflowEventsFromSnapshots(snapshot([]), snapshot([pullRequest(1, { ...receipt, incomingReviewFactsAvailable: "true" })])), /payload.incomingReviewFactsAvailable/);
+});
+
+test("new own PR feedback on the same head survives routing as a distinct source update", () => {
+  const facts = { relation: "authored", nextAction: "address_review", reviewFeedbackAvailable: true, reviewFeedbackCount: 1, reviewFeedbackDigest: "a".repeat(64), reviewFeedbackAt: "2026-08-02T01:30:00Z", reviewFeedbackIds: ["thread:1"] };
+  const previous = snapshot([pullRequest(1, facts)]);
+  const changed = snapshot([pullRequest(1, { ...facts, reviewFeedbackDigest: "b".repeat(64), reviewFeedbackIds: ["thread:1", "thread:2"], reviewFeedbackCount: 2 })]);
+  const events = workflowEventsFromSnapshots(previous, changed);
+  assert.ok(events.length > 0);
+  assert.ok(events.some(({ payload }) => payload.changedFields.includes("reviewFeedbackDigest")));
+  assert.ok(events.every(({ payload }) => payload.headRefOid === "head-1" && payload.reviewFeedbackDigest === "b".repeat(64)));
+  for (const event of events) assert.deepEqual(normalizeStoredWorkflowEvent(event), event);
+  assert.deepEqual(workflowEventsFromSnapshots(changed, changed), []);
+  const large = workflowEventsFromSnapshots(null, snapshot([pullRequest(1, { ...facts, reviewFeedbackCount: 1_250, reviewFeedbackIds: Array.from({ length: 1_250 }, (_, index) => `thread:${index}`) })]));
+  assert.equal(large[0].payload.reviewFeedbackCount, 1_250);
+  assert.equal(Object.hasOwn(large[0].payload, "reviewFeedbackIds"), false);
+});
 
 test("snapshot projection is a deterministic safe replay checkpoint", () => {
   const input = snapshot(
@@ -220,7 +266,7 @@ test("issues outside the active window stay in dashboard facts but never enter a
   ]);
 });
 
-test("an issue emits one left-scope event when it naturally ages out", () => {
+test("an admitted Issue only leaves scope on actual removal, even after it ages out", () => {
   const item = issue(23, { updatedAt: "2026-08-01T04:00:00.000Z" });
   const previous = snapshot([item]);
   const current = snapshot([item], {
@@ -231,7 +277,9 @@ test("an issue emits one left-scope event when it naturally ages out", () => {
     issueActiveWindowDays: 14,
   });
 
-  assert.deepEqual(eventTypes(events), [
+  assert.deepEqual(events, []);
+  const removed = snapshot([], { refreshedAt: "2026-08-17T04:00:00.000Z" });
+  assert.deepEqual(eventTypes(workflowEventsFromSnapshots(current, removed, { issueActiveWindowDays: 14 })), [
     `${item.id}:issue.left_scope`,
   ]);
 });

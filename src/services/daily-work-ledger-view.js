@@ -221,6 +221,9 @@ function projectRoleWorkloads(items) {
       tasks: [],
     };
     workload.counts[status.group] += 1;
+    if (item.status === "waiting_external" && item.statusReason === "issue_publication_approval") {
+      workload.pendingPublications = (workload.pendingPublications ?? 0) + 1;
+    }
     retainTopWorkloadTask(workload.tasks, workloadTask(item));
     roles.set(roleId, workload);
   }
@@ -439,7 +442,15 @@ export class DailyWorkLedgerView {
       if (!page || !Array.isArray(page.items)) {
         throw new TypeError("ledger returned an invalid work item page");
       }
-      items.push(...page.items);
+      const dispatched = page.items.filter(item => item.event?.eventType?.startsWith("issue.") &&
+        ["intent_failed", "intent_delivered"].includes(item.statusReason));
+      if (dispatched.length && this.ledger.readItemProgress) {
+        const progress = await this.ledger.readItemProgress(dispatched.map(item => item.itemId));
+        const reasons = new Map(progress.map(item => [item.itemId, item.statusReason]));
+        for (const item of page.items) {
+          items.push(reasons.has(item.itemId) ? { ...item, statusReason: reasons.get(item.itemId) } : item);
+        }
+      } else items.push(...page.items);
       if (page.nextCursor === null) return items;
       if (
         typeof page.nextCursor !== "string" || page.items.length === 0 ||

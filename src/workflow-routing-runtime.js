@@ -29,6 +29,10 @@ export async function createWorkflowRoutingRuntime(
     clock,
     operationQueue,
     actionAdmissionGate,
+    trackedIssueIds,
+    scopeExitRecoveryReader,
+    scopeReentryReader,
+    roleHandoffReader,
     createGuard = (options) => new ProcessExclusiveGuard(options),
   } = {},
 ) {
@@ -38,7 +42,10 @@ export async function createWorkflowRoutingRuntime(
   );
   const definition = normalizeWorkflowRoutingConfig(
     withOwnerWorkRequestDefaultRoute(
-      withPrLifecycleRoutes(configuredDefinition),
+      withPrLifecycleRoutes(configuredDefinition, {
+        automaticPrTesting: config.githubActions?.enabled !== false,
+        automaticOwnPrRepair: config.githubActions?.enabled === true && config.githubActions.automaticOwnPrRepair === true,
+      }),
     ),
   );
   if (typeof createGuard !== "function") {
@@ -64,10 +71,14 @@ export async function createWorkflowRoutingRuntime(
       store,
       router,
       exclusiveLease: guard,
+      trackedIssueIds,
       issueActiveWindowDays:
         config.githubRead?.issueActiveWindowDays ??
         DEFAULT_ISSUE_ACTIVE_WINDOW_DAYS,
       ...(actionAdmissionGate === undefined ? {} : { actionAdmissionGate }),
+      ...(scopeExitRecoveryReader === undefined ? {} : { scopeExitRecoveryReader }),
+      ...(scopeReentryReader === undefined ? {} : { scopeReentryReader }),
+      ...(roleHandoffReader === undefined ? {} : { roleHandoffReader }),
       ...(clock ? { clock } : {}),
       ...(operationQueue ? { operationQueue } : {}),
     });

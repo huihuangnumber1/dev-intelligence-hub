@@ -10,16 +10,6 @@ import {
   MEMORY_JOURNAL_KEY,
 } from "../src/services/local-memory-journal.js";
 
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, resolve, reject };
-}
-
 function record(index, overrides = {}) {
   return {
     schemaVersion: 1,
@@ -227,8 +217,8 @@ test("journal append is durable, content-idempotent, and persists a separate ind
 });
 
 test("a committed memory append yields after publishing journal and index state", async () => {
-  const yieldStarted = deferred();
-  const releaseYield = deferred();
+  const yieldStarted = Promise.withResolvers();
+  const releaseYield = Promise.withResolvers();
   const { store, journal } = await fixture({
     postCommitYield: async () => {
       yieldStarted.resolve();
@@ -388,6 +378,65 @@ test("new work-item revisions obsolete every older persisted revision across rep
     }).items.map(({ labels }) => labels.lifecycle),
     ["obsolete", "obsolete", "current"],
   );
+});
+
+function coherentSnapshot(revision = 9) {
+  const projection = authorityProjectionCommit([]);
+  projection.projectionState.workLedgerRevision = revision;
+  return { ...projection, workItems: { records: [trustedWorkRecord(1)], ledgerRevision: revision,
+    authorityStateDigest: EMPTY_AUTHORITY_STATE_DIGEST, graphCursor: 0, graphCheckpointDigest: null } };
+}
+
+test('one coherent publication durably commits both work and verified authority without an intermediate epoch', async () => {
+  const { store, journal } = await fixture();
+  const before = store.writes.filter(key => key === MEMORY_JOURNAL_KEY).length;
+  const input = coherentSnapshot();
+  const result = await journal.appendCoherentAuthoritySnapshot(input);
+  assert.equal(result.added, 1);
+  assert.equal(store.writes.filter(key => key === MEMORY_JOURNAL_KEY).length, before + 1);
+  const persisted = store.values.get(MEMORY_JOURNAL_KEY).lifecycleAuthority;
+  assert.equal(persisted.workLedgerRevision, 9);
+  assert.equal(persisted.authorityProjection.workLedgerRevision, 9);
+  const recovered = (await fixture({ store })).journal;
+  assert.equal(recovered.getAuthorityState().workLedgerRevision, 9);
+  assert.equal(recovered.getAuthorityProjectionState().workLedgerRevision, 9);
+  assert.equal((await recovered.appendCoherentAuthoritySnapshot(input)).added, 0);
+});
+
+test('coherent publication rejects mixed revisions, digest mismatches and untrusted work before durable writes', async () => {
+  for (const mutate of [x => { x.projectionState.workLedgerRevision++; },
+    x => { x.projectionState.authorityStateDigest = 'a'.repeat(64); },
+    x => { delete x.workItems.graphCursor; delete x.workItems.graphCheckpointDigest; },
+    x => { x.workItems.records = [record(1)]; }]) {
+    const { store, journal } = await fixture(), before = store.writes.length, input = coherentSnapshot();
+    mutate(input);
+    await assert.rejects(Promise.resolve().then(() => journal.appendCoherentAuthoritySnapshot(input)));
+    assert.equal(store.writes.length, before);
+    assert.equal(journal.getAuthorityState().workLedgerRevision, 0);
+    assert.equal(journal.getAuthorityProjectionState().workLedgerRevision, 0);
+  }
+});
+
+test('a lost coherent-write acknowledgement recovers the same complete pair after restart', async () => {
+  const { store, journal } = await fixture(), input = coherentSnapshot();
+  const write = store.write.bind(store); let fail = true;
+  store.write = async (key, value) => { await write(key, value);
+    if (key === MEMORY_JOURNAL_KEY && fail) { fail = false; throw new Error('fixture acknowledgement lost'); } };
+  await assert.rejects(journal.appendCoherentAuthoritySnapshot(input), /acknowledgement lost/);
+  assert.equal(journal.getAuthorityState().workLedgerRevision, 0);
+  const recovered = (await fixture({ store })).journal;
+  assert.equal(recovered.getAuthorityState().workLedgerRevision, 9);
+  assert.equal(recovered.getAuthorityProjectionState().workLedgerRevision, 9);
+  assert.equal((await recovered.appendCoherentAuthoritySnapshot(input)).added, 0);
+});
+
+test('coherent publication rejects a same-epoch authority fork even while its old authority projection lags', async () => {
+  const { store, journal } = await fixture();
+  await appendTrustedWork(journal, [trustedWorkRecord(1)], 9);
+  const before = store.writes.length, input = coherentSnapshot(9);
+  input.workItems.authorityStateDigest = input.projectionState.authorityStateDigest = 'a'.repeat(64);
+  await assert.rejects(journal.appendCoherentAuthoritySnapshot(input), { code: 'MEMORY_LIFECYCLE_AUTHORITY_CONFLICT' });
+  assert.equal(store.writes.length, before);
 });
 
 test("one trusted commit atomically adopts a graph checkpoint and more than 160 work items", async () => {
@@ -1518,4 +1567,48 @@ test("query and batch boundaries reject unknown fields and sparse arrays", async
   const records = new Array(1);
   assert.throws(() => journal.appendBatch({ records }), /records 无效/);
   assert.throws(() => journal.search({ cursor: "not-a-cursor" }), /cursor 无效/);
+});
+
+
+test("recovery retires orphaned unbound consultation history once without altering checkpoint or old records", async () => {
+  const store = memoryStore();
+  const { journal } = await fixture({ store });
+  const candidate = authorityProjectionRecord("consultation-request", {
+    applies: false, current: true, bindingDigest: null, inputBinding: null,
+  });
+  await journal.appendAuthorityProjection(authorityProjectionCommit([candidate]));
+  await journal.append(record(2));
+  const damaged = store.values.get(MEMORY_JOURNAL_KEY);
+  damaged.lifecycleAuthority.authorityProjection.entries = [];
+  const before = structuredClone(damaged);
+  store.values.set(MEMORY_JOURNAL_KEY, damaged);
+  const recovered = await fixture({ store });
+  const fixed = store.values.get(MEMORY_JOURNAL_KEY);
+  assert.deepEqual(fixed.records.slice(0, before.records.length), before.records);
+  assert.deepEqual(fixed.lifecycleAuthority, before.lifecycleAuthority);
+  assert.equal(fixed.records.length, before.records.length + 1);
+  assert.equal(fixed.revision, before.revision + 1);
+  assert.deepEqual(fixed.records.at(-1).evidence, [`supersedes:${before.records[0].recordId}`]);
+  assert.equal(JSON.parse(fixed.records.at(-1).content).authority.current, false);
+  assert.equal(recovered.journal.readRecords({ recordIds: [before.records[0].recordId] }).items[0].labels.lifecycle, "obsolete");
+  await fixture({ store });
+  assert.deepEqual(store.values.get(MEMORY_JOURNAL_KEY), fixed);
+  const corrupt = structuredClone(before);
+  corrupt.records[0].contentDigest = "f".repeat(64);
+  store.values.set(MEMORY_JOURNAL_KEY, corrupt);
+  const writes = store.writes.length;
+  await assert.rejects(fixture({ store }));
+  assert.equal(store.writes.length, writes);
+});
+
+test("authority projection cannot remove a current unbound consultation without an obsolete supersession", async () => {
+  const { store, journal } = await fixture();
+  const candidate = authorityProjectionRecord("consultation-request", {
+    applies: false, current: true, bindingDigest: null, inputBinding: null,
+  });
+  await journal.appendAuthorityProjection(authorityProjectionCommit([candidate]));
+  const writes = store.writes.length;
+  await assert.rejects(journal.appendAuthorityProjection(authorityProjectionCommit([], { revision: 2 })),
+    error => error.code === "MEMORY_LIFECYCLE_AUTHORITY_INVALID");
+  assert.equal(store.writes.length, writes);
 });

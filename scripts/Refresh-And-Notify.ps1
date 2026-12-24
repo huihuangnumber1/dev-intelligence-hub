@@ -17,10 +17,10 @@ function Get-ConfiguredPort {
     } else {
         throw "Neither private nor example configuration is available."
     }
-    $base = Get-Content -LiteralPath $configSource -Raw | ConvertFrom-Json
+    $base = Get-Content -LiteralPath $configSource -Raw -Encoding UTF8 | ConvertFrom-Json
     $port = $base.port
     if (Test-Path -LiteralPath $configurationStateFile -PathType Leaf) {
-        $state = Get-Content -LiteralPath $configurationStateFile -Raw | ConvertFrom-Json
+        $state = Get-Content -LiteralPath $configurationStateFile -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($null -ne $state.activeVersion) {
             $active = @($state.versions | Where-Object {
                 $_.version -eq $state.activeVersion

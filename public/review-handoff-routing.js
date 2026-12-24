@@ -21,7 +21,7 @@ export function normalizeReviewHandoffHistory(value) {
       typeof person.login !== "string" || !GITHUB_LOGIN.test(person.login) ||
       typeof person.product !== "string" || !/^[a-z0-9](?:[a-z0-9._-]{0,126}[a-z0-9])?$/.test(person.product))) return null;
   if (selection.workType === "testing" && person === null) return null;
-  if (!["pending", "retrying", "completed"].includes(value.status) ||
+  if (!["pending", "retrying", "completed", "stale"].includes(value.status) ||
       !Number.isSafeInteger(value.attempts) || value.attempts < 0 ||
       typeof value.requestId !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value.requestId) ||
       typeof value.acceptedRequestId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{6,127}$/.test(value.acceptedRequestId)) return null;
@@ -31,11 +31,13 @@ export function normalizeReviewHandoffHistory(value) {
     if (value.diagnosticCode !== null || [value.workItemId, value.roleId].some((id) =>
       typeof id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(id))) return null;
   } else if (value.workItemId !== null || value.roleId !== null) return null;
+  if (value.assignedLogin !== undefined && (value.status !== "completed" || !GITHUB_LOGIN.test(value.assignedLogin))) return null;
   return {
     selection: { workType: selection.workType, responsiblePerson: person === null ? null : { login: person.login, product: person.product } },
     requestId: value.requestId, acceptedRequestId: value.acceptedRequestId,
     status: value.status, attempts: value.attempts, diagnosticCode: value.diagnosticCode,
     workItemId: value.workItemId, roleId: value.roleId,
+    ...(value.assignedLogin ? { assignedLogin: value.assignedLogin } : {}),
   };
 }
 
@@ -117,6 +119,7 @@ const SELF_FIX_ACTIONS = new Set([
 ]);
 
 const LIFECYCLE_STAGE_LABELS = Object.freeze({
+  ui_test: "UI 自测",
   self_fix: "自己修复",
   external_review: "交给其他 Reviewer",
   testing: "交给测试",
@@ -205,13 +208,42 @@ export function prReviewLifecycleRoute(item, reviewEvent) {
 
 export function prLifecycleStatus(item) {
   if (item?.relation === "authored") {
+    if (item.nextAction === "wait_assignee" && item.reviewRepairProgress?.status === "handoff") {
+      const approved = item.reviewDecision === "APPROVED" && item.reviewDecisions?.some(review =>
+        review.state === "APPROVED" && review.reviewedHeadRefOid === item.headRefOid);
+      return Object.freeze({
+        ownership: "self",
+        stage: approved ? "testing" : "external_review",
+        title: approved ? "自己的 PR · 复审通过" : "自己的 PR · 等待复审",
+        nextOwner: item.assignees?.join("、") || "当前负责人",
+        nextStep: approved ? "按当前提交跟进 QA 测试结果。" : "当前提交复审通过后，系统会交给 QA。",
+      });
+    }
+    if (item.nextAction === "wait_ui_test") {
+      const missingCases = item.reviewRepairProgress?.ui === "needs_cases";
+      const pendingCapture = item.reviewRepairProgress?.ui === "needs_driver";
+      const waitingDatabase = item.reviewRepairProgress?.ui === "needs_database";
+      return Object.freeze({
+        ownership: "self",
+        stage: "ui_test",
+        title: waitingDatabase ? "自己的 PR · 等待测试库可用" : pendingCapture ? "自己的 PR · 等待采集实测"
+          : missingCases ? "自己的 PR · 待补充 Qt UI 用例" : "自己的 PR · Qt UI 自测",
+        nextOwner: missingCases ? "测试用例维护人" : "桌面测试执行器",
+        nextStep: missingCases
+          ? "当前提交缺少适用的业务用例，UI 测试尚未执行。系统会重新匹配新增用例。可在任务工作台查看内部复审进度，两项通过后才送外审。"
+          : item.actionReasons?.[0] || "等待当前提交的 Qt UI 测试结果",
+      });
+    }
     if (SELF_FIX_ACTIONS.has(item.nextAction)) {
+      const task = item.nextAction === "resolve_conflict" ? "解决合并冲突"
+        : item.nextAction === "fix_ci" ? "核查并修复失败的检查"
+        : item.nextAction === "continue_draft" ? "继续开发草稿" : "处理评审意见";
       return Object.freeze({
         ownership: "self",
         stage: "self_fix",
-        title: "自己的 PR · 修复闭环",
+        title: `自己的 PR · ${task}`,
         nextOwner: "开发工程师（自己）",
-        nextStep: "处理外部 Review 意见，测试并推送新 Head；随后重新进入 Review。",
+        nextStep: `${task}。如需修改，验证后更新原分支，按新提交复测并复审。`,
       });
     }
     if (

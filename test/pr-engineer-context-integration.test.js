@@ -14,10 +14,62 @@ import {
   RoleContextAssemblerError,
 } from "../src/services/role-context-assembler.js";
 import { WorkflowFactSource } from "../src/services/workflow-fact-source.js";
-import { createPullRequestWorkSource } from "../src/services/work-ledger-pr-source.js";
+import { createPullRequestWorkSource, currentWorkItemInputBinding } from "../src/services/work-ledger-pr-source.js";
+import { createBoundPullRequestContextReader } from "../src/services/bound-pull-request-context-reader.js";
+import { createPullRequestExecutionBinding } from "../src/domain/pull-request-execution-binding.js";
 
 const NOW = "2026-08-08T01:02:00.000Z";
 const HEAD_OID = "b".repeat(40);
+
+test("bound status readers retain atomic targets and reject wrong identities before any downstream decision", async () => {
+  const event = eventFixture(), fixture = roleFixture(event);
+  const input = { event, sourceBinding: currentWorkItemInputBinding(fixture.item) };
+  const binding = createPullRequestExecutionBinding(input);
+  const identity = createPullRequestReadIdentity({ executionBinding: binding, event });
+  let reads = 0, verified = 0, context = { identityDigest: identity.identityDigest };
+  const reader = createBoundPullRequestContextReader({
+    async verifyInput(value) { verified++; assert.deepEqual(value, binding); },
+    async readContext({ executionBinding }) { reads++; assert.deepEqual(executionBinding, binding); return context; },
+  });
+  assert.deepEqual(await reader.read(input), context);
+  assert.equal(reads, 1); assert.equal(verified, 1);
+  context = { identityDigest: "c".repeat(64) };
+  await assert.rejects(reader.read(input), /identity is stale/);
+  let getterCalls = 0;
+  context = Object.defineProperty({}, "identityDigest", { enumerable: true, get() { getterCalls++; return identity.identityDigest; } });
+  await assert.rejects(reader.read(input), /identity is stale/);
+  assert.equal(getterCalls, 0);
+  const denied = createBoundPullRequestContextReader({ async verifyInput() { throw new Error("Authority revoked"); },
+    async readContext() { assert.fail("unauthorized input cannot reach the status loader"); } });
+  await assert.rejects(denied.read(input), /Authority revoked/);
+  const mutable = structuredClone(input);
+  const isolated = createBoundPullRequestContextReader({ async verifyInput() {
+    mutable.event.payload.headRefOid = "d".repeat(40);
+  }, async readContext({ input: captured }) {
+    assert.equal(captured.event.payload.headRefOid, HEAD_OID);
+    return { identityDigest: identity.identityDigest };
+  } });
+  await isolated.read(mutable);
+  const beforeRejectedInputs = verified;
+  const cancelled = new AbortController(); cancelled.abort(new Error("cancelled context"));
+  await assert.rejects(reader.read(input, { signal: cancelled.signal }), /cancelled context/);
+  const extra = Object.defineProperty({ ...input }, "extra", { enumerable: true, get() { getterCalls++; return "invalid"; } });
+  await assert.rejects(reader.read(extra), /input is invalid/);
+  const nested = structuredClone(input);
+  Object.defineProperty(nested.event.payload, "extra", { enumerable: true, get() { getterCalls++; return "invalid"; } });
+  await assert.rejects(reader.read(nested), { code: "INVALID_WORKFLOW_EVENT" });
+  const headAccessor = structuredClone(input);
+  Object.defineProperty(headAccessor.event.payload, "headRefOid", { enumerable: true, get() { getterCalls++; return HEAD_OID; } });
+  await assert.rejects(reader.read(headAccessor), { code: "INVALID_WORKFLOW_EVENT" });
+  assert.equal(getterCalls, 0);
+  assert.equal(verified, beforeRejectedInputs);
+  const legacyEvent = normalizeWorkflowEvent({ schemaVersion: 1, eventType: event.eventType, occurredAt: event.occurredAt,
+    source: event.source, subject: event.subject, payload: { headRefOid: HEAD_OID } });
+  const legacy = roleFixture(legacyEvent);
+  const before = verified;
+  await assert.rejects(reader.read({ event: legacyEvent, sourceBinding: currentWorkItemInputBinding(legacy.item) }), /atomic Git target/);
+  assert.equal(verified, before);
+});
 
 class MemoryStore {
   constructor() {

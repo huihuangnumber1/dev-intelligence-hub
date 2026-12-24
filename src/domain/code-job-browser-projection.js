@@ -1,4 +1,6 @@
 import { CODE_JOB_STATUSES } from "./code-job-vocabulary.js";
+import { projectTestSummary } from "./test-result-summary.js";
+import { isCodeJobVerificationOutcome } from "./code-job-verification-outcome.js";
 import {
   normalizeCodeExecutionSource,
   sameCodeExecutionSource,
@@ -20,6 +22,8 @@ const CODE_ACTION_TYPES = new Set([
   "read_text",
   "search_text",
   "write_text",
+  "delete_file",
+  "keep_file",
   "run_profile",
   "complete",
 ]);
@@ -306,9 +310,11 @@ function projectedObservationResult(observation) {
       error,
     };
   }
-  if (["read_text", "write_text"].includes(observation.actionType)) {
+  if (["read_text", "write_text", "delete_file", "keep_file"].includes(observation.actionType)) {
     return {
       path: safeWorkspacePath(observation.action.path),
+      ...(observation.actionType === "keep_file" ? { kept: source.kept === true } : {}),
+      ...(observation.actionType === "delete_file" ? { deleted: source.deleted === true } : {}),
       sha256: typeof source.sha256 === "string" && SHA256.test(source.sha256)
         ? source.sha256
         : null,
@@ -345,6 +351,7 @@ function projectedObservationResult(observation) {
       signal: typeof source.signal === "string" ? source.signal : null,
       durationMs: Number.isFinite(source.durationMs) ? source.durationMs : 0,
       timedOut: source.timedOut === true,
+      ...projectTestSummary(source.testSummary),
       error,
     };
   }
@@ -386,6 +393,15 @@ function projectedTerminalDetail(detail) {
       result[key] = detail[key].filter((entry) => typeof entry === "string");
     }
   }
+  if (detail.completionReport && typeof detail.completionReport === "object") {
+    const report = detail.completionReport;
+    result.completionReport = Object.fromEntries(
+      ["actionId", "actionDigest", "workspaceRevision", "outcome"]
+        .filter(key => typeof report[key] === "string").map(key => [key, report[key]]),
+    );
+    result.completionReport.evidence = Array.isArray(report.evidence)
+      ? report.evidence.filter(entry => typeof entry === "string") : [];
+  }
   if (detail.manifest && typeof detail.manifest === "object") {
     result.manifest = {
       created: projectedPathEntries(detail.manifest.created),
@@ -408,6 +424,9 @@ export function projectCodeJobObservationForBrowser(observation) {
     detailDigest: observation.detailDigest,
     detail: {
       schemaVersion: observation.detail?.schemaVersion ?? 1,
+      ...(["write_text", "delete_file", "keep_file"].includes(observation.actionType) && observation.status === "failed" &&
+          observation.detail?.origin === "host_pre_execution_rejection" && observation.detail.notExecuted === true
+        ? { origin: "host_pre_execution_rejection", notExecuted: true } : {}),
       executor: projectedExecutor(observation.detail?.executor),
       result: projectedObservationResult(observation),
     },
@@ -693,6 +712,9 @@ function assertProjectionLifecycle(projection, progress, error) {
   } = progress;
   if (
     !CODE_JOB_STATUS_SET.has(projection.status) ||
+    (Object.hasOwn(projection, "verificationOutcome") &&
+      (projection.status !== "failed" || projection.operation !== "verify" ||
+        !isCodeJobVerificationOutcome(projection.verificationOutcome))) ||
     !Number.isSafeInteger(projection.revision) ||
     projection.revision < 1 ||
     Date.parse(updatedAt) < Date.parse(createdAt) ||
@@ -702,8 +724,7 @@ function assertProjectionLifecycle(projection, progress, error) {
       (Date.parse(latestRecordedAt) < Date.parse(createdAt) ||
         Date.parse(latestRecordedAt) > Date.parse(updatedAt))) ||
     (projection.status === "queued" &&
-      (updatedAt !== createdAt ||
-        turn !== 0 ||
+      (turn !== 0 ||
         pendingActionType !== null ||
         terminalResult !== null ||
         pause !== null ||
@@ -756,8 +777,12 @@ export function normalizeCodeJobBrowserProjection(
   error = invalidProjection(),
 ) {
   const suppliedKeys = dataEntries(value, error).map(([key]) => key);
-  const shape = projectionShape(suppliedKeys);
-  assertExactKeys(value, expectedProjectionKeys(shape), error);
+  const hasVerificationOutcome = suppliedKeys.includes("verificationOutcome");
+  const shape = projectionShape(suppliedKeys.filter((key) => key !== "verificationOutcome"));
+  assertExactKeys(value, [
+    ...expectedProjectionKeys(shape),
+    ...(hasVerificationOutcome ? ["verificationOutcome"] : []),
+  ], error);
   const projection = withLegacyProgress(value, shape, error);
   if (shape.startsWith("bound") && projection.inputBinding !== null) {
     let inputBinding;
@@ -852,8 +877,12 @@ function validateProjectedCodeJob(projection) {
 
 export function projectNormalizedCodeJobForBrowser(job) {
   const execution = job.execution;
+  const verificationOutcome = job.status === "failed" && job.grant.operation === "verify"
+    ? execution.result?.detail?.code
+    : null;
   return validateProjectedCodeJob(
     projectBrowserFields(job, {
+      ...(isCodeJobVerificationOutcome(verificationOutcome) ? { verificationOutcome } : {}),
       turn: execution.turn,
       pendingActionType: execution.pendingAction?.action.type ?? null,
       observationCount: execution.observations.length,
@@ -898,6 +927,9 @@ export function projectNormalizedCodeJobForBrowser(job) {
 export function projectArchivedCodeJobForBrowser(tombstone) {
   return validateProjectedCodeJob(
     projectBrowserFields(tombstone, {
+      ...(tombstone.outcome.verificationOutcome != null
+        ? { verificationOutcome: tombstone.outcome.verificationOutcome }
+        : {}),
       turn: tombstone.outcome.turn,
       pendingActionType: null,
       observationCount: tombstone.outcome.observationCount,

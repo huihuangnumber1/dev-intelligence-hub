@@ -156,7 +156,8 @@ test("the session deferral store safely falls back when storage is unavailable",
 test("all attention sources share one dialog and one unified next endpoint", async () => {
   const { html, app } = await sources();
 
-  assert.equal((html.match(/<dialog\b/g) || []).length, 2);
+  assert.equal((html.match(/<dialog id="confirmation-dialog"/g) || []).length, 1);
+  assert.equal((html.match(/<dialog id="task-run-dialog"/g) || []).length, 1);
   assert.match(
     html,
     /<dialog id="detail-dialog" aria-label="详情">/,
@@ -224,7 +225,7 @@ test("deferred confirmations have a visible retry control with failure-safe reco
       restore.indexOf("await refreshConfirmationQueue"),
   );
   assert.match(restore, /catch \(error\)[\s\S]*rememberDeferredConfirmation/);
-  assert.match(restore, /queueMicrotask\(showNextConfirmation\)/);
+  assert.match(restore, /queueMicrotask\(\(\) => showNextConfirmation\(true\)\)/);
 });
 
 test("internal renderer cannot manufacture an external action control", async () => {
@@ -237,7 +238,8 @@ test("internal renderer cannot manufacture an external action control", async ()
   assert.match(internalRenderer, /data-internal-choice/);
   assert.match(internalRenderer, /data-internal-operation="reject"/);
   assert.match(internalRenderer, /data-internal-operation="later"/);
-  assert.match(internalRenderer, /escapeHtml\(item\.question/);
+  assert.match(internalRenderer, /escapeHtml\(display\.question/);
+  assert.match(internalRenderer, /internalAttentionDisplay\(item\)/);
   assert.doesNotMatch(internalRenderer, /data-external-operation/);
   assert.doesNotMatch(internalRenderer, /\/api\/confirmations\//);
 });

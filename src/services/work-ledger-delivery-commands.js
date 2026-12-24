@@ -2,6 +2,7 @@ import {
   normalizeWorkGraphAcceptanceContract,
   normalizeWorkGraphDelivery,
 } from "../domain/work-graph-contract.js";
+import { isWorkGraphDeliveryReviewWait } from './work-ledger-pr-cutover-commands.js';
 import {
   assertWorkItemNotInLegacyPullRequestCutover,
   replaceWorkLedgerRecord,
@@ -595,8 +596,7 @@ export function planWorkGraphDeliveryDecision({ state, input, clock }) {
   assertExpectedWorkGraphRevision(command.expectedGraphRevision, state);
   assertItemRevision(item, command.expectedTaskRevision);
   if (
-    item.status !== "waiting_external" ||
-    item.statusReason !== "delivery_submitted" ||
+    !isWorkGraphDeliveryReviewWait(state, item) ||
     submitted.contractRevision !==
       item.graph.acceptanceContracts.at(-1).revision ||
     delivery.revision !== item.graph.deliveries.length + 1 ||

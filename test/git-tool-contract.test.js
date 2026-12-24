@@ -4,7 +4,6 @@ import test from "node:test";
 import {
   normalizePullRequestGitTarget,
   pullRequestGitTargetFromEvent,
-  pullRequestGitTargetMatchesEvent,
   samePullRequestGitTarget,
 } from "../src/domain/git-tool-contract.js";
 
@@ -104,9 +103,8 @@ test("rejects partial, mixed-format, ambiguous, and accessor Git targets", () =>
 test("creates a target only from a complete, base-repository-bound event", () => {
   const observed = pullRequestGitTargetFromEvent(event());
   assert.equal(observed.sourceAccountId, "runtime-user");
-  assert.equal(pullRequestGitTargetMatchesEvent(observed, event()), true);
   assert.equal(
-    pullRequestGitTargetMatchesEvent(observed, event({ baseRefOid: "c".repeat(40) })),
+    samePullRequestGitTarget(observed, pullRequestGitTargetFromEvent(event({ baseRefOid: "c".repeat(40) }))),
     false,
   );
 

@@ -1,12 +1,13 @@
+import { requirePort, positiveInteger, normalizeClock } from "./work-proposal-handler.js";
 import {
+  MAX_WORK_PROPOSAL_LEASE_DURATION_MS,
   WORK_PROPOSAL_STATUSES,
   assertWorkProposalExactKeys,
   boundedWorkProposalText,
   cloneWorkProposalValue,
   isTerminalWorkProposalStatus,
-  normalizeBoundWorkProposal,
+  normalizeStoredWorkProposal,
   normalizeWorkProposalAdvanceRequest,
-  normalizeWorkProposalDigest,
   normalizeWorkProposalReference,
   normalizeWorkProposalTimestamp,
   safeWorkProposalInteger,
@@ -23,22 +24,6 @@ const RUNTIME_ADMISSION_FAILURES = new Set([
   "RUNTIME_CONFIGURATION_NOT_READY",
   "RUNTIME_CONFIGURATION_STATE_UNKNOWN",
 ]);
-
-function requirePort(value, methods, name) {
-  if (!value || methods.some((method) => typeof value[method] !== "function")) {
-    throw new TypeError(`${name} is invalid`);
-  }
-  return Object.fromEntries(
-    methods.map((method) => [method, value[method].bind(value)]),
-  );
-}
-
-function positiveInteger(value, name, maximum) {
-  if (!Number.isSafeInteger(value) || value < 1 || value > maximum) {
-    throw new TypeError(`${name} is invalid`);
-  }
-  return value;
-}
 
 function cycleOptions(value, fallback) {
   if (
@@ -72,19 +57,6 @@ function cycleOptions(value, fallback) {
   };
 }
 
-function normalizeClock(clock) {
-  let value;
-  try {
-    value = clock();
-  } catch (cause) {
-    throw new TypeError("clock failed", { cause });
-  }
-  return normalizeWorkProposalTimestamp(
-    value,
-    new TypeError("clock is invalid"),
-  );
-}
-
 function normalizeClaim(value) {
   const error = new TypeError("runner claim is invalid");
   assertWorkProposalExactKeys(
@@ -92,35 +64,7 @@ function normalizeClaim(value) {
     ["proposal", "status", "revision", "attempt", "downstreamRef", "lease"],
     error,
   );
-  assertWorkProposalExactKeys(
-    value.proposal,
-    [
-      "proposalId",
-      "contentDigest",
-      "policyVersion",
-      "kind",
-      "requestedBy",
-      "source",
-      "binding",
-      "payload",
-    ],
-    error,
-  );
-  const proposal = normalizeBoundWorkProposal({
-    proposalId: value.proposal.proposalId,
-    policyVersion: value.proposal.policyVersion,
-    kind: value.proposal.kind,
-    requestedBy: value.proposal.requestedBy,
-    source: value.proposal.source,
-    binding: value.proposal.binding,
-    payload: value.proposal.payload,
-  });
-  if (
-    normalizeWorkProposalDigest(value.proposal.contentDigest, error) !==
-    proposal.contentDigest
-  ) {
-    throw error;
-  }
+  const proposal = normalizeStoredWorkProposal(value.proposal, error);
   if (!NONTERMINAL_STATUSES.has(value.status)) throw error;
   assertWorkProposalExactKeys(
     value.lease,
@@ -245,7 +189,7 @@ export class WorkProposalRunnerService {
     this.#leaseDurationMs = positiveInteger(
       leaseDurationMs,
       "leaseDurationMs",
-      300_000,
+      MAX_WORK_PROPOSAL_LEASE_DURATION_MS,
     );
     if (this.#leaseDurationMs < 1_000) {
       throw new TypeError("leaseDurationMs is invalid");

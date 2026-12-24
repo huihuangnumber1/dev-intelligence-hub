@@ -33,20 +33,15 @@ function brokerFailure(code) {
   return Object.assign(new Error(`fictional ${code} private detail`), { code });
 }
 
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, resolve, reject };
-}
-
 function waitForAbort(signal) {
   if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    signal.addEventListener("abort", resolve, { once: true });
+  return new Promise((resolve, reject) => {
+    // The real child keeps Node alive. Our fake needs a bounded wait of its own.
+    const timer = setTimeout(() => reject(new Error("Expected abort did not arrive")), 10_000);
+    signal.addEventListener("abort", () => {
+      clearTimeout(timer);
+      resolve();
+    }, { once: true });
   });
 }
 
@@ -437,7 +432,7 @@ test("close rejects queued admission and waits for the active lease", async (t) 
   const current = await fixture(t);
   const active = await current.broker.acquire({ signal: new AbortController().signal });
   const queued = current.broker.acquire({ signal: new AbortController().signal });
-  const closeResult = deferred();
+  const closeResult = Promise.withResolvers();
   void current.broker.close().then(closeResult.resolve, closeResult.reject);
 
   await assert.rejects(queued, { code: "STRUCTURED_PROVIDER_UNAVAILABLE" });
@@ -498,8 +493,8 @@ test("readStatus runs only a bounded no-model login probe and removes its tree",
 });
 
 test("simultaneous readStatus callers share one isolated login probe", async (t) => {
-  const probeStarted = deferred();
-  const releaseProbe = deferred();
+  const probeStarted = Promise.withResolvers();
+  const releaseProbe = Promise.withResolvers();
   let probes = 0;
   const current = await fixture(t, {
     store: {
@@ -616,7 +611,7 @@ test("readStatus maps credential and CLI failures without leaking their detail",
 });
 
 test("cancelling an active readStatus probe cleans up without fencing later work", async (t) => {
-  const probeStarted = deferred();
+  const probeStarted = Promise.withResolvers();
   const current = await fixture(t, {
     store: {
       async beginTask() { return Object.freeze(Object.create(null)); },
@@ -757,8 +752,8 @@ test("readStatus resolves queued subscribers when the active lease finishes stag
 });
 
 test("readStatus does not report available while beginTask is still failing", async (t) => {
-  const beginStarted = deferred();
-  const releaseBegin = deferred();
+  const beginStarted = Promise.withResolvers();
+  const releaseBegin = Promise.withResolvers();
   let probes = 0;
   const current = await fixture(t, {
     store: {
@@ -822,7 +817,7 @@ test("checkAvailability fences future work when credential publication is unsafe
 });
 
 test("cleanup failure takes precedence over cancellation and fences the broker", async (t) => {
-  const processStarted = deferred();
+  const processStarted = Promise.withResolvers();
   const current = await fixture(t, {
     processRunner: {
       async run({ signal }) {
@@ -881,7 +876,7 @@ test("a status probe can finish cleanup after the former ten-second limit", {
 test("abort plus reap failure never captures or cleans and permanently fences admission", async (t) => {
   for (const operation of ["readStatus", "checkAvailability"]) {
     await t.test(operation, async (child) => {
-      const processStarted = deferred();
+      const processStarted = Promise.withResolvers();
       const current = await fixture(child, {
         processRunner: {
           async run({ signal }) {
@@ -1087,7 +1082,7 @@ test("default readStatus budget includes supervised CLI startup under host load"
 });
 
 test("internal broker deadline is a timeout while caller abort remains cancellation", async (t) => {
-  const statusStarted = deferred();
+  const statusStarted = Promise.withResolvers();
   const statusFixture = await fixture(t, {
     statusTimeoutMs: 5,
     operationTimeoutMs: 2_000,
@@ -1104,7 +1099,7 @@ test("internal broker deadline is a timeout while caller abort remains cancellat
   assert.equal((await statusResult).state, "cli_unavailable");
   await statusFixture.broker.close();
 
-  const started = deferred();
+  const started = Promise.withResolvers();
   const current = await fixture(t, {
     statusTimeoutMs: 5,
     operationTimeoutMs: 2_000,
@@ -1128,7 +1123,7 @@ test("internal broker deadline is a timeout while caller abort remains cancellat
   afterTimeout.release({ safe: true });
   await current.broker.close();
 
-  const callerStarted = deferred();
+  const callerStarted = Promise.withResolvers();
   const caller = await fixture(t, {
     statusTimeoutMs: 5,
     operationTimeoutMs: 5_000,
@@ -1151,8 +1146,8 @@ test("internal broker deadline is a timeout while caller abort remains cancellat
 });
 
 test("an operation deadline reached during credential capture cannot become success", async (t) => {
-  const captureStarted = deferred();
-  const releaseCapture = deferred();
+  const captureStarted = Promise.withResolvers();
+  const releaseCapture = Promise.withResolvers();
   let operationSignal = null;
   const store = {
     async beginTask({ signal }) {
@@ -1183,8 +1178,8 @@ test("an operation deadline reached during credential capture cannot become succ
 });
 
 test("caller cancellation reached during mandatory cleanup cannot become success", async (t) => {
-  const cleanupStarted = deferred();
-  const releaseCleanup = deferred();
+  const cleanupStarted = Promise.withResolvers();
+  const releaseCleanup = Promise.withResolvers();
   const current = await fixture(t, {
     prepareCleanupTrees: async (roots) => {
       let closed = false;

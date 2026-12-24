@@ -17,7 +17,6 @@ import {
 import { parseJsonWithUniqueKeys } from "../lib/strict-json.js";
 import { SupervisedProcessRunner } from "../lib/supervised-process-runner.js";
 
-const TEST_CONSTRUCTION_TOKEN = Object.freeze({});
 const STATUS_TEXT = "Logged in using ChatGPT";
 const STATUS_TIMEOUT_MS = 90_000;
 const STATUS_OUTPUT_LIMIT = 4_096;

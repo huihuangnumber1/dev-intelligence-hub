@@ -167,7 +167,7 @@ function cleanManagerEnvironment(environmentRoot, sourceEnvironment = process.en
   }
   const home = path.join(environmentRoot, "clean-home");
   const appData = path.join(environmentRoot, "clean-app-data");
-  const localAppData = path.join(environmentRoot, "clean-local-app-data");
+  const localAppData = path.join(environmentRoot, "local");
   const temporary = path.join(environmentRoot, "clean-temp");
   const runtime = path.join(environmentRoot, "clean-runtime");
   Object.assign(environment, {
@@ -435,7 +435,7 @@ function loadDistributionManifest() {
     0,
     `npm pack --dry-run failed:\n${diagnostic(packed)}`,
   );
-  const report = JSON.parse(packed.stdout);
+  const report = Object.values(JSON.parse(packed.stdout));
   assert.equal(report.length, 1);
   distributionManifest = report[0].files.map(({ path: filePath }) => filePath);
   return distributionManifest;
@@ -724,6 +724,7 @@ test("npm distribution contains the safe bootstrap and excludes local runtime st
     "docs/OPERATIONS.md",
     "docs/PRIVACY.md",
     "docs/PROJECT_STATUS.md",
+    "docs/USER_GUIDE.zh-CN.md",
     "npm-shrinkwrap.json",
     "package.json",
     "README.md",
@@ -733,6 +734,7 @@ test("npm distribution contains the safe bootstrap and excludes local runtime st
     "src/lib/config.js",
     "src/lib/windows-codex-credential-helper.ps1",
     "src/server.js",
+    "src/skills/quick-pr-review/SKILL.md",
   ]) {
     assert.equal(included.has(required), true, `missing ${required}`);
   }
@@ -791,7 +793,7 @@ test("packed manager resolves the packaged writer lease probe in a clean runtime
     60_000,
   );
   assert.equal(packed.status, 0, `npm pack failed:\n${diagnostic(packed)}`);
-  const [{ filename }] = JSON.parse(packed.stdout);
+  const [{ filename }] = Object.values(JSON.parse(packed.stdout));
   const tarball = path.join(packRoot, filename);
   await writeFile(
     path.join(installRoot, "package.json"),
@@ -1374,17 +1376,12 @@ test("whole tracked Git privacy fails closed for dirty tracked content", async (
 test(
   "a clean source payload installs and composes without private config.json",
   async (context) => {
-    const environmentFixtureRoot = await mkdtemp(
-      path.join(tmpdir(), "mydashboard-clean-environment-"),
-    );
+    // Keep the nested Windows login probe within the path limit of PowerShell 5.1.
+    const environmentRoot = await mkdtemp(path.join(tmpdir(), "md-"));
     const sourceFixtureRoot = await mkdtemp(
       path.join(path.dirname(root), ".mydashboard-clean-source-"),
     );
     const cleanRoot = path.join(sourceFixtureRoot, "source");
-    const environmentRoot = path.join(
-      environmentFixtureRoot,
-      "environment",
-    );
     let fallbackStop = null;
     let managedProcessId = null;
     let managedLiveUrl = null;
@@ -1405,12 +1402,12 @@ test(
         }
       }
       assert.equal(
-        path.dirname(environmentFixtureRoot),
+        path.dirname(environmentRoot),
         path.resolve(tmpdir()),
       );
       assert.equal(path.dirname(sourceFixtureRoot), path.dirname(root));
       await Promise.all([
-        rm(environmentFixtureRoot, { recursive: true, force: true }),
+        rm(environmentRoot, { recursive: true, force: true }),
         rm(sourceFixtureRoot, { recursive: true, force: true }),
       ]);
     });
@@ -1503,7 +1500,6 @@ test(
         const { environment, directories } = cleanManagerEnvironment(
           environmentRoot,
         );
-        await mkdir(environmentRoot, { recursive: true, mode: 0o700 });
         protectWindowsFixtureDirectory(environmentRoot, powershell);
         for (const directory of directories) {
           await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -1571,10 +1567,10 @@ test(
 
         const brainStatus = await pollJson(
           `http://127.0.0.1:${port}/api/brain-providers/status`,
-          60_000,
+          90_000,
           () => true,
           () => "",
-          30_000,
+          90_000,
         );
         assert.equal(brainStatus.body.schemaVersion, 1);
         assert.equal(

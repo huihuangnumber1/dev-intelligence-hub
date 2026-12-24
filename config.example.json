@@ -19,6 +19,9 @@
   },
   "githubActions": {
     "enabled": false,
+    "automaticReview": true,
+    "assignAfterAutomaticReview": true,
+    "automaticOwnPrRepair": false,
     "credentialMode": "gh-login",
     "enabledActions": []
   },
@@ -52,7 +55,7 @@
         "onMatch": "stop"
       },
       {
-        "id": "issue-events-to-requirements",
+        "id": "issue-events-to-development",
         "source": "root",
         "enabled": true,
         "priority": 90,
@@ -71,7 +74,7 @@
           ]
         },
         "targets": [
-          { "type": "role", "id": "requirements-analyst" }
+          { "type": "role", "id": "developer" }
         ],
         "onMatch": "stop"
       },
@@ -246,7 +249,7 @@
       },
       "developer": {
         "name": "开发工程师",
-        "mission": "主动读取已验收输入，提出受策略约束的代码动作并提交可验证的变更交付。",
+        "mission": "从 Issue 开始负责分析需求或定位根因，开发、自测、自审并根据审查和 QA 反馈修复，提交可验证的交付结果。",
         "enabled": true,
         "scheduleMinutes": 3,
         "initialPaused": true,

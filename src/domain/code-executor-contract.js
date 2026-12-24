@@ -21,6 +21,8 @@ const ACTION_KEYS = Object.freeze({
     "path",
     "query",
   ],
+  delete_file: ["type", "actionId", "expectedWorkspaceRevision", "path", "expectedSha256"],
+  keep_file: ["type", "actionId", "expectedWorkspaceRevision", "path", "expectedSha256"],
   write_text: [
     "type",
     "actionId",
@@ -179,18 +181,23 @@ function normalizeExecutionSource(value, inputBinding) {
 export function normalizeStartRequest(value) {
   return normalize(() => {
     const hasExecutionSource = Object.hasOwn(value ?? {}, "executionSource");
+    const issue = Object.hasOwn(value ?? {}, "issueHeadOid");
     assertExactKeys(value, [
       "sessionId",
       "workspaceId",
       "requestedBy",
       "inputBinding",
+      ...(issue ? ["issueHeadOid"] : []),
       ...(hasExecutionSource ? ["executionSource"] : []),
     ]);
     const inputBinding = normalizeInputBinding(value.inputBinding);
+    if (issue && (hasExecutionSource || inputBinding !== null || typeof value.issueHeadOid !== "string" ||
+        !/^[a-f0-9]{40}$/.test(value.issueHeadOid))) throw invalidRequest();
     return {
       sessionId: assertSafeId(value.sessionId),
       workspaceId: assertSafeId(value.workspaceId),
       requestedBy: normalizeRequestedBy(value.requestedBy),
+      ...(issue ? { issueHeadOid: value.issueHeadOid } : {}),
       inputBinding,
       ...(hasExecutionSource
         ? {
@@ -234,6 +241,9 @@ function normalizeAction(value) {
         path: assertString(value.path),
         query: assertString(value.query),
       };
+    case "delete_file":
+    case "keep_file":
+      return { ...common, path: assertString(value.path), expectedSha256: assertSha256(value.expectedSha256) };
     case "write_text":
       return {
         ...common,

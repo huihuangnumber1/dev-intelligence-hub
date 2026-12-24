@@ -149,7 +149,7 @@ function request(server, {
   });
 }
 
-async function composedServer(store, root, signals, configuration = config()) {
+async function composedServer(store, root, signals, configuration = config(), onReady = () => {}) {
   const clock = () => new Date();
   const application = await createApplication({
     config: configuration,
@@ -179,6 +179,7 @@ async function composedServer(store, root, signals, configuration = config()) {
       backupDirectory: path.join(root, "backups"),
     },
   });
+  onReady(application);
   const server = createDashboardServer(application, {
     backgroundWork: {
       async signalAgency(options) {
@@ -218,6 +219,8 @@ test("real loopback HTTP reaches production routing, feed, ledger, graph, and re
   assert.equal(created.status, 201);
   assert.equal(created.body.deduplicated, false);
   assert.equal(created.body.phase, "intaken");
+  assert.equal(created.body.progress.status, "queued");
+  assert.equal(created.body.progress.itemId, created.body.workItemId);
   assert.deepEqual(created.body.assignment.target, {
     type: "role",
     id: "orchestrator",
@@ -237,6 +240,9 @@ test("real loopback HTTP reaches production routing, feed, ledger, graph, and re
   assert.equal(items.body.items.length, 1);
   assert.equal(graph.body.totalTaskCount, 1);
   assert.equal(requests.body.items.length, 1);
+  assert.equal(requests.body.items[0].progress.status, "queued");
+  assert.equal(requests.body.items[0].progress.itemId, created.body.workItemId);
+  assert.deepEqual(requests.body.items[0].progress.currentTarget, { type: "role", id: "orchestrator" });
   assert.equal(assignments.body.items[0].target.id, "orchestrator");
   assert.equal(items.body.items[0].itemId, created.body.workItemId);
   assert.equal(graph.body.graph.tasks[0].taskId, created.body.workItemId);
@@ -265,6 +271,71 @@ test("real loopback HTTP reaches production routing, feed, ledger, graph, and re
   );
   assert.deepEqual(signals, [{ trigger: "owner_request_created" }]);
   await server.shutdown();
+});
+
+test("sync lists Issues without starting work, selected development survives retries, updates and restart", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "selected-issues-"));
+  const store = new StateStore(path.join(root, "state"));
+  const configuration = config();
+  configuration.employees.roles.developer = { ...role(), workerId: "employee-developer",
+    permissions: { allowedIntents: ["ask_user", "handoff", "submit_delivery", "complete"] } };
+  configuration.employees.roles.tester = { ...configuration.employees.roles.developer, workerId: "employee-tester" };
+  configuration.workCoordination.policy.capabilityRoles.development = "developer";
+  configuration.workCoordination.policy.capabilityRoles.testing = "tester";
+  configuration.workflowRouting.rules = [{ id: "legacy-issues", source: "root", enabled: true,
+    priority: 1, fallback: false, condition: { op: "globAny", path: "eventType", patterns: ["issue.*"] },
+    targets: [{ type: "role", id: "developer" }], onMatch: "stop" }];
+  let app;
+  const start = () => composedServer(store, root, [], configuration, value => { app = value; });
+  let server = await start();
+  t.after(async () => {
+    if (server.listening) await server.shutdown();
+    await rm(root, { recursive: true, force: true });
+  });
+  const at = seconds => new Date(Date.now() - 60_000 + seconds * 1000).toISOString();
+  const items = [1, 2, 3].map(number => ({
+    kind: "issue", repo: "acme/repo", number, id: `github:issue:acme/repo#${number}`,
+    title: "Fix display", state: "open", relation: "assigned", updatedAt: at(number === 3 ? -2_000_000 : 0),
+  }));
+  const sync = async seconds => {
+    const snapshot = { refreshedAt: at(seconds), sourceStatus: { githubIssues: { ok: true, stale: false } }, items };
+    await store.write("snapshot", snapshot);
+    const result = await app.workflowRouting.ingestSnapshot({ snapshot });
+    await app.workCoordination.intake();
+    return result;
+  };
+  const post = (item, requestId = crypto.randomUUID()) => request(server, {
+    method: "POST", pathname: "/api/work/requests", trusted: true,
+    body: ownerWorkRequestForItem(item, { requestId, workType: "development", priority: "high" }),
+  });
+  assert.equal((await sync(1)).assignments.length, 0);
+  const [first, repeated] = await Promise.all([post(items[0]), post(items[0])]);
+  assert.deepEqual([first.status, repeated.status].sort(), [200, 201]);
+  assert.equal(first.body.workItemId, repeated.body.workItemId);
+  assert.equal((await post(items[2])).status, 201);
+  assert.deepEqual((await app.workflowRouting.ingestSnapshot({ snapshot: await store.read("snapshot") })).assignments, []);
+  await server.shutdown();
+  server = await start();
+  assert.equal((await post(items[0])).body.workItemId, first.body.workItemId);
+  items[0].title = "Updated display";
+  items[0].updatedAt = at(2);
+  items[1].updatedAt = at(2);
+  await sync(3);
+  const records = (await store.read("work-ledger-state")).items;
+  assert.deepEqual(records.map(item => item.event.subject.number), [1, 3]);
+  assert.equal(records[0].issueUpdate.payload.title, items[0].title);
+  assert.equal(records[0].currentTarget.id, "developer");
+  assert.equal(records[1].issueUpdate.subject.number, 3);
+  const testIssue = () => request(server, { method: "POST", pathname: "/api/work/requests", trusted: true,
+    body: ownerWorkRequestForItem(items[0], { requestId: crypto.randomUUID(), workType: "testing", priority: "high" }) });
+  const tests = await Promise.all([testIssue(), testIssue()]);
+  assert.deepEqual(tests.map(response => response.status).sort(), [200, 201]);
+  assert.equal(tests[0].body.workItemId, tests[1].body.workItemId);
+  assert.notEqual(tests[0].body.workItemId, first.body.workItemId);
+  assert.equal(tests[0].body.assignment.target.id, "tester");
+  items.shift();
+  await sync(4);
+  assert.equal((await store.read("work-ledger-state")).items[0].status, "cancelled");
 });
 
 test("manual Issue requirements crosses HTTP intake and replays one durable task after restart", async (t) => {
@@ -341,6 +412,22 @@ test("manual Issue requirements crosses HTTP intake and replays one durable task
     body: { ...input, priority: "urgent" },
   });
   assert.equal(conflict.status, 409);
+  const sourceUrl = "https://github.com/ExampleOrg/ProductApp/issues/13303";
+  const history = await request(server, {
+    pathname: `/api/work/requests?sourceUrl=${encodeURIComponent(sourceUrl)}`,
+  });
+  assert.equal(history.status, 200);
+  assert.deepEqual(history.body.items.map(({ requestId }) => requestId), [input.requestId]);
+  assert.equal(history.body.items[0].workItemId, created.body.workItemId);
+  for (const query of [
+    `sourceUrl=${encodeURIComponent(sourceUrl.replace("issues", "pull"))}`,
+    `sourceUrl=${encodeURIComponent(sourceUrl.replace("13303", "133030"))}`,
+  ]) {
+    assert.deepEqual((await request(server, { pathname: `/api/work/requests?${query}` })).body.items, []);
+  }
+  for (const query of ["sourceUrl=invalid", `sourceUrl=${encodeURIComponent(sourceUrl)}&sourceUrl=invalid`]) {
+    assert.equal((await request(server, { pathname: `/api/work/requests?${query}` })).status, 400);
+  }
   assert.equal((await request(server, {
     pathname: "/api/work/items?limit=10",
   })).body.items.length, 1);

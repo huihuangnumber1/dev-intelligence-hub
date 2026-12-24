@@ -77,6 +77,7 @@ test("memory runtime exposes least-authority frozen ports and closes once", asyn
   assert.deepEqual(Object.keys(runtime.lifecycleProducer).sort(), [
     "adoptGraphCheckpoint",
     "appendAuthorityProjection",
+    "appendCoherentAuthoritySnapshot",
     "appendGraphEvents",
     "appendProjectionRecords",
     "appendWorkItems",

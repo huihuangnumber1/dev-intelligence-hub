@@ -1,21 +1,18 @@
+import { requirePort, positiveInteger, sameValue, nextAttemptAt, terminal, normalizeFailure, normalizeHandlerInput } from "./work-proposal-handler.js";
 import { normalizeConfirmationPlan } from "../domain/confirmation-contract.js";
 import { normalizeReviewHandoff } from "../domain/review-handoff.js";
 import { createGitHubReviewProposalConfirmationPlan } from "../domain/github-review-proposal-confirmation.js";
 import {
-  WORK_PROPOSAL_STATUSES,
   assertWorkProposalExactKeys,
   cloneWorkProposalValue,
-  isTerminalWorkProposalStatus,
   normalizeWorkProposalDigest,
   normalizeWorkProposalTimestamp,
-  safeWorkProposalInteger,
   workProposalDataEntries,
   workProposalError,
 } from "../domain/work-proposal-contract.js";
 import { WorkProposalRunnerService } from "./work-proposal-runner.js";
 
 const GITHUB_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
-const FAILURE_CODE = /^[A-Z][A-Z0-9_]{0,127}$/;
 const MAX_POLL_INTERVAL_MS = 24 * 60 * 60 * 1_000;
 const CONFIRMATION_STATUSES = new Set([
   "pending",
@@ -25,9 +22,6 @@ const CONFIRMATION_STATUSES = new Set([
   "stale",
   "rejected",
 ]);
-const ACTIVE_PROPOSAL_STATUSES = new Set(
-  WORK_PROPOSAL_STATUSES.filter((status) => !isTerminalWorkProposalStatus(status)),
-);
 const REQUIRED_CONFIRMATION_KEYS = Object.freeze([
   "id",
   "kind",
@@ -55,6 +49,8 @@ const FACTORY_KEYS = new Set([
   "enabled",
   "runner",
   "confirmationProducer",
+  "automaticReviewPublisher",
+  "publicationAdopter",
   "inputAuthorityVerifier",
   "pullRequestContextReader",
   "actorAccountId",
@@ -75,99 +71,11 @@ function invalidConfirmation(message = "GitHub Review 确认结果无效") {
   return workProposalError("INVALID_GITHUB_REVIEW_CONFIRMATION", message);
 }
 
-function requirePort(value, methods, name) {
-  if (!value || methods.some((method) => typeof value[method] !== "function")) {
-    throw new TypeError(`${name} is invalid`);
-  }
-  return Object.fromEntries(
-    methods.map((method) => [method, value[method].bind(value)]),
-  );
-}
-
-function positiveInteger(value, name, maximum) {
-  if (!Number.isSafeInteger(value) || value < 1 || value > maximum) {
-    throw new TypeError(`${name} is invalid`);
-  }
-  return value;
-}
-
 function normalizeActor(value) {
   if (typeof value !== "string" || !GITHUB_LOGIN.test(value)) {
     throw new TypeError("actorAccountId is invalid");
   }
   return value;
-}
-
-function normalizeClock(clock) {
-  let value;
-  try {
-    value = clock();
-  } catch (cause) {
-    throw new TypeError("clock failed", { cause });
-  }
-  return normalizeWorkProposalTimestamp(
-    value,
-    new TypeError("clock is invalid"),
-  );
-}
-
-function sameValue(left, right) {
-  try {
-    return (
-      JSON.stringify(cloneWorkProposalValue(left)) ===
-      JSON.stringify(cloneWorkProposalValue(right))
-    );
-  } catch {
-    return false;
-  }
-}
-
-function downstreamReference(value, error) {
-  if (value === null) return null;
-  if (typeof value !== "string") throw error;
-  return value;
-}
-
-function normalizeHandlerInput(value) {
-  const error = invalidProposal();
-  assertWorkProposalExactKeys(
-    value,
-    ["proposal", "status", "attempt", "downstreamRef"],
-    error,
-  );
-  if (!ACTIVE_PROPOSAL_STATUSES.has(value.status)) throw error;
-  return {
-    proposal: value.proposal,
-    status: value.status,
-    attempt: safeWorkProposalInteger(value.attempt, "attempt", {
-      minimum: 1,
-      error,
-    }),
-    downstreamRef: downstreamReference(value.downstreamRef, error),
-  };
-}
-
-function normalizeFailure(value, error) {
-  assertWorkProposalExactKeys(
-    value,
-    ["code", "outcome", "retryable", "at"],
-    error,
-  );
-  if (
-    typeof value.code !== "string" ||
-    !FAILURE_CODE.test(value.code) ||
-    !["absent", "unknown"].includes(value.outcome) ||
-    typeof value.retryable !== "boolean" ||
-    value.retryable !== (value.outcome === "absent")
-  ) {
-    throw error;
-  }
-  return {
-    code: value.code,
-    outcome: value.outcome,
-    retryable: value.retryable,
-    at: normalizeWorkProposalTimestamp(value.at, error),
-  };
 }
 
 function normalizeConfirmationItem(value, expected) {
@@ -241,25 +149,11 @@ function normalizeConfirmationItem(value, expected) {
   return { ...item, failure };
 }
 
-function nextAttemptAt(clock, pollIntervalMs) {
-  return new Date(
-    Date.parse(normalizeClock(clock)) + pollIntervalMs,
-  ).toISOString();
-}
-
 function waitingConfirmation(item, clock, pollIntervalMs) {
   return {
     status: "waiting_confirmation",
     downstreamRef: item.id,
     nextAttemptAt: nextAttemptAt(clock, pollIntervalMs),
-  };
-}
-
-function terminal(status, summary, item, evidence = []) {
-  return {
-    status,
-    summary,
-    evidence: [`confirmation:${item.id}`, ...evidence],
   };
 }
 
@@ -306,6 +200,8 @@ export class GitHubReviewProposalHandler {
   #actorAccountId;
   #clock;
   #pollIntervalMs;
+  #automaticReviewPublisher;
+  #adoptPublication;
 
   constructor({
     confirmationProducer,
@@ -314,6 +210,8 @@ export class GitHubReviewProposalHandler {
     actorAccountId,
     clock = () => new Date(),
     pollIntervalMs = 15_000,
+    automaticReviewPublisher = null,
+    publicationAdopter = null,
   } = {}) {
     const producer = requirePort(
       confirmationProducer,
@@ -343,10 +241,16 @@ export class GitHubReviewProposalHandler {
       "pollIntervalMs",
       MAX_POLL_INTERVAL_MS,
     );
+    this.#automaticReviewPublisher = automaticReviewPublisher;
+    this.#adoptPublication = publicationAdopter === null ? null : requirePort(publicationAdopter, ["handle"], "publicationAdopter").handle;
   }
 
-  async handle(value) {
-    const input = normalizeHandlerInput(value);
+  async handle(value, options = {}) {
+    const input = normalizeHandlerInput(value, invalidProposal());
+    if (Object.hasOwn(input.proposal.payload, "publicationReuse")) {
+      if (this.#adoptPublication === null) throw workProposalError("REVIEW_PUBLICATION_REUSE_UNAVAILABLE", "既有 Review 复用验证器不可用");
+      return this.#adoptPublication(input, options);
+    }
     const initialPlan = createGitHubReviewProposalConfirmationPlan(input.proposal, {
       actorAccountId: this.#actorAccountId,
       legacyRecovery: true,
@@ -424,6 +328,30 @@ export class GitHubReviewProposalHandler {
           throw error;
         }
       }
+    } else if (input.attempt > 1 || authority === null) {
+      // The queue may have completed publication before the proposal runner
+      // persisted its downstream reference. Recover the exact historical plan;
+      // current assignment changes cannot erase an observed external result.
+      const candidates = [initialExpected, selfExpected, legacySelfExpected, legacyUnversionedSelfExpected];
+      for (const id of new Set(candidates.map((candidate) => candidate.id))) {
+        let stored;
+        try { stored = await this.#get(id); }
+        catch (error) {
+          if (error?.code === "CONFIRMATION_NOT_FOUND") continue;
+          throw error;
+        }
+        for (const candidate of candidates.filter((candidate) => candidate.id === id)) {
+          try {
+            item = normalizeConfirmationItem(stored, candidate);
+            referencedExpected = candidate;
+            break;
+          } catch (error) {
+            if (error?.code !== "INVALID_GITHUB_REVIEW_CONFIRMATION") throw error;
+          }
+        }
+        if (item === null) throw invalidConfirmation();
+        break;
+      }
     }
     const migratesLegacySelfReview =
       selfAuthored &&
@@ -469,6 +397,10 @@ export class GitHubReviewProposalHandler {
     if (item === null) {
       item = normalizeConfirmationItem(await this.#enqueue(plan), expected);
     }
+    if (this.#automaticReviewPublisher !== null && item.status === "pending") {
+      const published = await this.#automaticReviewPublisher.publish(item, { publicationAllowed: !selfAuthored });
+      if (published !== item) item = normalizeConfirmationItem(published, expected);
+    }
     return transitionFor(item, this.#clock, this.#pollIntervalMs);
   }
 
@@ -480,7 +412,8 @@ export class GitHubReviewProposalHandler {
         verified = await this.#verifyInputAuthority(
           cloneWorkProposalValue(inputBinding),
         );
-      } catch {
+      } catch (error) {
+        if (error?.code === "OWNER_REVIEW_ASSIGNMENT_UNAVAILABLE") throw error;
         return null;
       }
       return sameValue(verified, inputBinding) ? { author: null } : null;
@@ -490,7 +423,8 @@ export class GitHubReviewProposalHandler {
       context = await this.#readPullRequestContext(
         cloneWorkProposalValue(inputBinding),
       );
-    } catch {
+    } catch (error) {
+      if (error?.code === "OWNER_REVIEW_ASSIGNMENT_UNAVAILABLE") throw error;
       return null;
     }
     if (
@@ -498,16 +432,21 @@ export class GitHubReviewProposalHandler {
       typeof context !== "object" ||
       Array.isArray(context) ||
       Object.getPrototypeOf(context) !== Object.prototype ||
-      Reflect.ownKeys(context).length !== 2 ||
+      Reflect.ownKeys(context).some(key => !["inputBinding", "author", "reviewFeedbackDigest", "automaticOwnReview"].includes(key)) ||
+      (Object.hasOwn(context, "automaticOwnReview") && typeof context.automaticOwnReview !== "boolean") ||
       !Object.hasOwn(context, "inputBinding") ||
       !Object.hasOwn(context, "author") ||
+      (Object.hasOwn(context, "reviewFeedbackDigest") &&
+        (typeof context.reviewFeedbackDigest !== "string" || !/^[a-f0-9]{64}$/.test(context.reviewFeedbackDigest))) ||
       !sameValue(context.inputBinding, inputBinding) ||
       (context.author !== null &&
         (typeof context.author !== "string" || !GITHUB_LOGIN.test(context.author)))
     ) {
       return null;
     }
-    return { author: context.author };
+    // Old automatic own-PR proposals have no external publication authority.
+    // The existing stale path settles their exact confirmation on recovery.
+    return context.automaticOwnReview ? null : { author: context.author };
   }
 
   async #invalidateChangedAuthorization(item, expected, proposal) {
@@ -627,6 +566,8 @@ export function createGitHubReviewProposalRunnerService(value = {}) {
     actorAccountId: options.actorAccountId,
     clock: options.clock,
     pollIntervalMs: options.pollIntervalMs,
+    automaticReviewPublisher: options.automaticReviewPublisher,
+    publicationAdopter: options.publicationAdopter,
   });
   return new WorkProposalRunnerService({
     runner: options.runner,

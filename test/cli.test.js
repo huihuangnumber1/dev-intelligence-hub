@@ -35,16 +35,6 @@ function memoryStore() {
   };
 }
 
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, resolve, reject };
-}
-
 async function temporaryProjectRoot(t) {
   const directory = await mkdtemp(path.join(tmpdir(), "mydashboard-cli-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -259,8 +249,8 @@ test(
   async (t) => {
     const isolatedProjectRoot = await temporaryProjectRoot(t);
     const events = [];
-    const cleanupStarted = deferred();
-    const releaseCleanup = deferred();
+    const cleanupStarted = Promise.withResolvers();
+    const releaseCleanup = Promise.withResolvers();
     const startupFailure = new Error("workflow startup failed");
     const running = runCli({
       arguments: ["refresh"],
@@ -332,7 +322,7 @@ test(
   async (t) => {
     const isolatedProjectRoot = await temporaryProjectRoot(t);
     const events = [];
-    const firstClose = deferred();
+    const firstClose = Promise.withResolvers();
     const startupFailure = new Error("workflow startup failed");
     const lateCleanupFailure = new Error("executor cleanup failed late");
     let closeAttempts = 0;
@@ -660,7 +650,7 @@ test(
   async (t) => {
   const isolatedProjectRoot = await temporaryProjectRoot(t);
   const events = [];
-  const releaseClose = deferred();
+  const releaseClose = Promise.withResolvers();
 
   const failure = await runCli({
     arguments: ["refresh"],
@@ -712,8 +702,8 @@ test(
   { timeout: 2_000 },
   async () => {
     const events = [];
-    const closeStarted = deferred();
-    const releaseClose = deferred();
+    const closeStarted = Promise.withResolvers();
+    const releaseClose = Promise.withResolvers();
     let closeCalls = 0;
     let closeReleased = false;
     const running = runCli({
@@ -821,8 +811,8 @@ test(
   { timeout: 2_000 },
   async () => {
     const events = [];
-    const closeStarted = deferred();
-    const firstClose = deferred();
+    const closeStarted = Promise.withResolvers();
+    const firstClose = Promise.withResolvers();
     const operationFailure = new Error("refresh failed");
     const lateLeaseFailure = new Error("writer lease close failed late");
     let closeCalls = 0;

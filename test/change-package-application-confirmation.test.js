@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  changePackageApplicationConfirmationId,
   createChangePackageApplicationConfirmationPlan,
   normalizeChangePackageApplicationEnvelope,
 } from "../src/domain/change-package-application-confirmation.js";
@@ -125,7 +124,7 @@ test("a verified package becomes one exact source-application confirmation", () 
   assert.equal(value.kind, "local.change-package-apply");
   assert.equal(
     value.id,
-    changePackageApplicationConfirmationId(packageManifest, request()),
+    createChangePackageApplicationConfirmationPlan(packageManifest, request()).id,
   );
   assert.deepEqual(value.actor, {
     provider: "local-code",

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { normalizeIssueCodeTarget } from "../domain/issue-code-target.js";
 
 import { normalizeDeliveryEvidenceTarget } from "../domain/delivery-evidence-contract.js";
 import {
@@ -212,6 +213,8 @@ function normalizeContext(value) {
     "executionSource",
     "controlledCommitEvidence",
     "evidenceTarget",
+    "internalReview",
+    "issueCodeTarget",
   ].filter((key) => Object.hasOwn(value ?? {}, key));
   const entries = exact(value, [
     "assignmentId",
@@ -231,6 +234,18 @@ function normalizeContext(value) {
     roleId: safeId(entries.get("roleId"), "roleId"),
     event,
   };
+  if (entries.has("issueCodeTarget")) {
+    const target = normalizeIssueCodeTarget(entries.get("issueCodeTarget"));
+    if (!event.eventType.startsWith("issue.") || target.taskId !== context.workItemId || target.eventId !== event.eventId ||
+        target.roleId !== context.roleId || target.issue.repository !== event.subject.repository || target.issue.number !== event.subject.number) {
+      contextError("Issue code target 与来源不匹配");
+    }
+    context.issueCodeTarget = target;
+  }
+  if (entries.has("internalReview")) {
+    if (entries.get("internalReview") !== true) contextError("internalReview 无效");
+    context.internalReview = true;
+  }
   if (entries.has("evidenceTarget")) {
     try {
       context.evidenceTarget = normalizeDeliveryEvidenceTarget(
@@ -406,6 +421,14 @@ export function createWorkIntentPolicy({
   function bind({ context: contextValue, intent: intentValue } = {}) {
     const context = normalizeContext(contextValue);
     const intent = normalizeWorkIntent(intentValue);
+    const internalReview = context.internalReview === true ||
+      context.event.eventType === "pull_request.internal_review_requested" ||
+      (context.roleId === trustedCapabilities.get("pr-review") &&
+       context.event.eventType === "pull_request.owner_requested" &&
+       context.event.payload?.workType === "development");
+    if (internalReview && ["propose_github_review", "propose_github_pull_request_action"].includes(intent.type)) {
+      denied("内部复审结果应在本地交付或退回研发");
+    }
     if (
       context.executionSource !== undefined &&
       intent.type !== "propose_code_action"
@@ -483,6 +506,7 @@ export function createWorkIntentPolicy({
         {
           verdict: intent.verdict,
           body: intent.body,
+          ...(intent.publicationReuse === undefined ? {} : { publicationReuse: intent.publicationReuse }),
           evidence: intent.evidence,
           ...commonPayload,
         },
@@ -542,8 +566,12 @@ export function createWorkIntentPolicy({
         denied("岗位无权提出该代码操作");
       }
       const repository = context.event.subject.repository;
-      const workspaceId = trustedWorkspaces.get(repository);
-      if (!workspaceId) denied("事件仓库没有受信工作区映射");
+      const issueCodeTarget = context.issueCodeTarget;
+      const workspaceId = trustedWorkspaces.get(issueCodeTarget?.repository ?? repository);
+      if (issueCodeTarget && workspaceId !== issueCodeTarget.workspaceId) contextError("Issue code target 工作区已变化");
+      if (!workspaceId) {
+        throw new WorkIntentPolicyError("WORK_INTENT_WORKSPACE_UNMAPPED", "事件仓库没有受信工作区映射");
+      }
       const inputBinding = proposalInputBinding(context);
       if (inputBinding !== null && inputBinding.schemaVersion !== 2) {
         denied("旧版 PR 输入绑定只能恢复查看，不能创建新的代码工作提案");
@@ -560,6 +588,7 @@ export function createWorkIntentPolicy({
           repository,
           workspaceId,
           inputBinding,
+          ...(issueCodeTarget === undefined ? {} : { issueCodeTarget }),
           ...(context.executionSource === undefined
             ? {}
             : { executionSource: structuredClone(context.executionSource) }),

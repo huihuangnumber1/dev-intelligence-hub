@@ -220,6 +220,10 @@ function createFixtureServer() {
         json(response, 200, { items: [] });
         return;
       }
+      if (request.method === "GET" && url.pathname === "/api/task-runs") {
+        json(response, 200, { enabled: true, items: [], held: [], recent: [] });
+        return;
+      }
       if (
         request.method === "GET" &&
         url.pathname === "/api/brain-providers/status"
@@ -396,6 +400,9 @@ async function openDetailsBySummary(page, name) {
 
 function captureBrowserErrors(page) {
   const messages = [];
+  page.on("response", response => {
+    if (response.status() === 404) messages.push(`Missing fixture: ${new URL(response.url()).pathname}`);
+  });
   page.on("pageerror", (error) => messages.push(`pageerror: ${error.message}`));
   page.on("console", (message) => {
     if (message.type() === "error") messages.push(`console: ${message.text()}`);
@@ -409,10 +416,139 @@ const address = server.address();
 const origin = `http://127.0.0.1:${address.port}`;
 const browser = await launchBrowser();
 try {
+  const issues = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  const requests = [];
+  await issues.route("**/api/dashboard", route => {
+    const json = dashboardFixture();
+    json.groups.myIssues = [1, 2, 3].map(number => ({
+      id: `github:issue:acme/app#${number}`, kind: "issue", repo: "acme/app", number,
+      title: `Example ${number}`, updatedAt: json.meta.refreshedAt, automaticWorkEligible: number !== 3,
+    }));
+    return route.fulfill({ json });
+  });
+  await issues.route("**/api/work/requests", route => {
+    const request = route.request().postDataJSON();
+    requests.push(request);
+    return requests.length === 2
+      ? route.fulfill({ status: 503, json: { error: "try again" } })
+      : route.fulfill({ status: 201, json: { requestId: request.requestId, phase: "intaken" } });
+  });
+  await issues.goto(origin, { waitUntil: "networkidle" });
+  assert.equal(await issues.locator(".nav [data-view=workflow]").count(), 0);
+  await issues.locator('[data-view="issues"]').click();
+  const develop = issues.locator("[data-issue-develop]");
+  assert.equal(await issues.locator("[data-issue-select]").count(), 2);
+  assert.ok(await develop.isDisabled());
+  await issues.locator("[data-issue-all]").check();
+  await issues.locator("[data-issue-scope]").click();
+  assert.equal(await issues.locator("[data-issue-select]").count(), 3);
+  assert.equal(await issues.locator("[data-issue-select]:checked").count(), 2);
+  await develop.click();
+  await issues.getByText(/1 项提交失败/).waitFor();
+  assert.equal(await issues.locator("[data-issue-select]:checked").count(), 1);
+  await develop.click();
+  await issues.getByText(/可在工作台账查看进度/).waitFor();
+  assert.deepEqual(requests.map(request => request.issue.number), [1, 2, 2]);
+  assert.deepEqual(requests[1], requests[2]);
+  assert.ok(requests.every(request => request.workType === "development"));
+  assert.ok(await issues.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await issues.close();
+
+  const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true });
+  phone.setDefaultTimeout(6_000);
+  const commands = [];
+  let paired = false;
+  let questions = [
+    { requestId: "attention-" + "c".repeat(64), revision: 5, contentDigest: "d".repeat(64),
+      question: "是否要退出？", choices: [], context: [{ label: "来源事件", value: "issue.owner_requested · acme/app#3" }] },
+    { requestId: "attention-" + "a".repeat(64), revision: 7, contentDigest: "b".repeat(64),
+      context: [{ label: "来源事件", value: "issue.owner_requested · acme/app#1" }],
+      question: "选择验收范围", choices: [{ id: "main", label: "主界面" }] },
+  ];
+  await phone.route("**/*", async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/api/dashboard") {
+      const json = dashboardFixture();
+      json.groups.myIssues = [{ id: "github:issue:acme/app#1", kind: "issue", repo: "acme/app", number: 1,
+        state: "open", relation: "assigned", title: "Phone example", updatedAt: json.meta.refreshedAt, automaticWorkEligible: true }];
+      json.groups.actionNow = [{ id: "github:pr:acme/app#2", kind: "pull_request", repo: "acme/app", number: 2,
+        state: "open", relation: "authored", title: "Phone PR", updatedAt: json.meta.refreshedAt }];
+      return route.fulfill({ json });
+    }
+    if (url.pathname === "/api/employees") return route.fulfill({ json: { items: [
+      { id: "developer", workload: { pendingPublications: 1 } },
+    ] } });
+    if (url.pathname === "/api/work/daily/items") return route.fulfill({ json: { items: [{
+      itemId: "work-item-" + "c".repeat(64), status: "waiting_external", statusReason: "issue_publication_approval",
+      event: { eventType: "issue.updated", subject: { repository: "acme/app", number: 1 } },
+      currentTarget: { type: "role", id: "developer" }, updatedAt: new Date().toISOString(),
+    }] } });
+    if (["/api/work/daily/summary", "/api/work/timeline", "/api/code/jobs"].includes(url.pathname)) {
+      return route.fulfill({ json: { items: [] } });
+    }
+    if (url.pathname === "/api/mobile/status") return route.fulfill({ json: paired ? { paired, questions } : { paired } });
+    if (route.request().method() === "POST") {
+      const body = route.request().postDataJSON();
+      commands.push({ path: url.pathname, body });
+      if (url.pathname === "/api/mobile/pair") paired = body.code === "12345678";
+      if (url.pathname === "/api/mobile/answer") questions = questions.filter(item => item.requestId !== body.requestId);
+      return route.fulfill({ json: { paired } });
+    }
+    return route.fulfill({ response: await route.fetch({ url: origin + url.pathname + url.search }) });
+  });
+  await phone.goto("http://100.64.1.2:4174/", { waitUntil: "networkidle" });
+  assert.equal(await phone.locator("#reply-inbox").isVisible(), false);
+  await phone.getByRole("button", { name: /1 条 Issue 已通过自审/ }).waitFor();
+  await phone.locator('[data-view="issues"]').click();
+  assert.equal(await phone.locator("[data-issue-develop]").count(), 0);
+  await phone.getByText("Phone example", { exact: true }).first().click();
+  assert.equal(await phone.locator("[data-mobile-work]").count(), 0);
+  await phone.keyboard.press("Escape");
+  await phone.locator("#mobile-pair").click();
+  await phone.locator("#mobile-dialog input").fill("12345678");
+  await phone.locator("#mobile-dialog button[type=submit]").click();
+  await phone.locator("[data-issue-select]").check();
+  await phone.locator("[data-issue-develop]").click();
+  await phone.getByText(/可在工作台账查看进度/).waitFor();
+  await phone.getByText("Phone example", { exact: true }).first().click();
+  const details = phone.locator(".mobile-work-actions");
+  await phone.locator(".detail-reply").click();
+  assert.equal(await phone.locator("#mobile-title").textContent(), "选择验收范围");
+  await phone.getByText("稍后再看", { exact: true }).click();
+  await phone.getByText("Phone example", { exact: true }).first().click();
+  assert.deepEqual(await details.locator("button").allTextContents(), ["执行开发", "执行测试"]);
+  await details.getByRole("button", { name: "执行开发" }).click();
+  await details.getByText(/开发已提交/).waitFor();
+  assert.ok(await details.locator('[data-mobile-work="development"]').isDisabled());
+  await details.getByRole("button", { name: "执行测试" }).click();
+  await phone.getByText(/测试已提交/).waitFor();
+  await phone.keyboard.press("Escape");
+  await phone.locator('[data-view="prs"]').click();
+  await phone.getByText("Phone PR", { exact: true }).first().click();
+  assert.deepEqual(await details.locator("button").allTextContents(), ["执行测试"]);
+  await phone.keyboard.press("Escape");
+  assert.equal(await phone.locator("#reply-inbox button").count(), 2);
+  await phone.locator("#reply-inbox button").filter({ hasText: "acme/app#1" }).click();
+  await phone.locator("#mobile-dialog textarea").fill("只测主界面");
+  await phone.locator("#mobile-dialog .refresh-button").click();
+  await phone.locator("#reply-inbox button").filter({ hasText: "acme/app#1" }).waitFor({ state: "hidden" });
+  assert.equal(await phone.locator("#reply-inbox button").count(), 1);
+  await phone.locator("#issue-publication").click();
+  await phone.getByText("等你确认发布", { exact: true }).waitFor();
+  assert.equal(await phone.locator(".work-row code").textContent(), "work-item-" + "c".repeat(64));
+  assert.deepEqual(commands.map(command => command.path), ["/api/mobile/pair", "/api/mobile/start", "/api/mobile/start", "/api/mobile/start", "/api/mobile/answer"]);
+  assert.deepEqual(commands.slice(1, 4).map(({ body }) => body.workType), ["development", "development", "testing"]);
+  assert.equal(commands[2].body.id, "github:issue:acme/app#1");
+  assert.equal(commands[4].body.expectedRevision, 7);
+  assert.equal(commands[4].body.answer.text, "只测主界面");
+  assert.ok(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await phone.close();
+
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   const browserErrors = captureBrowserErrors(page);
   await page.goto(origin, { waitUntil: "networkidle" });
   await page.locator('[data-view="configuration"]').click();
+  await page.locator("[data-configuration-advanced]").click();
   await page.locator("[data-configuration-structured-form]").waitFor();
 
   assert.equal(
@@ -1150,6 +1286,48 @@ try {
   );
   assert.equal(unexpectedBrowserErrors.length, 0, unexpectedBrowserErrors.join("\n"));
 
+  // A tracker without a PR can be connected to an existing code workspace.
+  serverConfiguration.codeExecutor = {
+    enabled: false, gitCommand: "C:/Program Files/Git/mingw64/bin/git.exe", gitTimeoutMs: 30_000,
+    workspaces: [{ id: "app", sourceRoot: "app", gitHeadSnapshot: true }],
+  };
+  const source = "fixture/existing-service";
+  const target = "fixture/existing-application";
+  serverConfiguration.workCoordination.policy.workspaceByRepository = { [target]: "app" };
+  await page.reload({ waitUntil: "networkidle" });
+  await page.locator('[data-view="configuration"]').click();
+  await page.locator("[data-configuration-advanced]").click();
+  const mapping = await openDetailsBySummary(page, "新增Issue 仓库对应的代码仓库");
+  await mapping.locator("[data-configuration-template-key]").fill(source);
+  await mapping.locator("[data-configuration-template-field]").fill(target);
+  await mapping.getByRole("button", { name: "新增Issue 仓库对应的代码仓库" }).click();
+  const route = ["workCoordination", "policy", "issueCodeRepositoryBySource", source];
+  assert.equal(await field(page, route).inputValue(), target);
+  await field(page, route).fill("fixture/untracked");
+  await page.locator("[data-configuration-submit]").click();
+  assert.equal(await field(page, route).getAttribute("aria-invalid"), "true");
+  assert.equal(draftWrites.length, 1);
+  await field(page, route).fill(target);
+  const delivery = await openDetailsBySummary(page, "新增允许自动交付的代码仓库");
+  const policyPath = ["workCoordination", "policy", "issueDeliveryByRepository"];
+  await delivery.locator("[data-configuration-template-key]").fill(target);
+  await templateField(delivery, [...policyPath, "owner/repository", "reviewer"]).fill("external-reviewer");
+  await templateField(delivery, [...policyPath, "owner/repository", "qa"]).fill("external-qa");
+  await delivery.getByRole("button", { name: "新增允许自动交付的代码仓库" }).click();
+  assert.equal(await field(page, [...policyPath, target, "baseBranch"]).inputValue(), "main");
+  const allow = await openDetailsBySummary(page, "新增允许自动送审的工作项 ID");
+  const workItemId = "work-item-" + "a".repeat(64);
+  await allow.locator("[data-configuration-template-field]").fill(workItemId);
+  await allow.getByRole("button", { name: /新增允许自动送审的工作项 ID/ }).click();
+  assert.equal(await field(page, [...policyPath, target, "publishWorkItems", "0"]).inputValue(), workItemId);
+  const saved = page.waitForResponse(response => response.request().method() === "PUT" &&
+    new URL(response.url()).pathname === "/api/configuration/drafts/draft-1");
+  await page.locator("[data-configuration-submit]").click();
+  assert.equal((await saved).status(), 200);
+  assert.deepEqual(serverConfiguration.workCoordination.policy.issueCodeRepositoryBySource, { [source]: target });
+  assert.deepEqual(serverConfiguration.workCoordination.policy.issueDeliveryByRepository[target],
+    { baseBranch: "main", reviewer: "external-reviewer", qa: "external-qa", requiredChecks: ["regression"], publishWorkItems: [workItemId] });
+
   const mobile = await browser.newPage({ viewport: { width: 390, height: 844 } });
   const mobileErrors = captureBrowserErrors(mobile);
   await mobile.goto(origin, { waitUntil: "networkidle" });
@@ -1162,13 +1340,14 @@ try {
       horizontallyScrollable: nav.scrollWidth > nav.clientWidth,
       itemHeights: items.map((item) => item.getBoundingClientRect().height),
       itemFontSizes: items.map((item) => parseFloat(getComputedStyle(item).fontSize)),
-      shortcutDisplays: items.map((item) => getComputedStyle(item.querySelector("kbd")).display),
+      shortcutDisplays: [...nav.querySelectorAll(".nav-item kbd")].map(key => getComputedStyle(key).display),
     };
   });
   assert.equal(mobileNavigation.hintVisible, true);
   assert.equal(mobileNavigation.horizontallyScrollable, true);
   assert.equal(mobileNavigation.itemHeights.every((height) => height >= 44), true);
   assert.equal(mobileNavigation.itemFontSizes.every((size) => size >= 14), true);
+  assert.ok(mobileNavigation.shortcutDisplays.length > 0);
   assert.equal(mobileNavigation.shortcutDisplays.every((value) => value === "none"), true);
 
   await mobile.keyboard.press("s");
@@ -1185,7 +1364,9 @@ try {
   );
 
   await mobile.keyboard.press("0");
+  await mobile.locator("[data-configuration-advanced]").click();
   await mobile.locator("[data-configuration-structured-form]").waitFor();
+  assert.equal(await field(mobile, route).inputValue(), target);
   await openDetailsBySummary(mobile, "新增大脑 Provider");
   const overflow = await mobile.evaluate(() => ({
     document: document.documentElement.scrollWidth - window.innerWidth,

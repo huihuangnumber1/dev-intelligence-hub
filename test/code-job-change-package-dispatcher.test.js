@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   CODE_JOB_ACTIONS_BY_OPERATION,
+  codeJobActions,
   createCodeJobGrant,
   createQueuedCodeJob,
   updateCodeJobLifecycle,
@@ -10,7 +11,7 @@ import {
 import { createChangePackage } from "../src/domain/change-package-contract.js";
 import { createCodeJobChangePackageEvent } from "../src/domain/code-job-change-package-event.js";
 import { createConflictPreparationBinding } from "../src/domain/conflict-preparation-binding.js";
-import { createConflictCodeExecutionSource } from "../src/domain/code-execution-source.js";
+import { createConflictCodeExecutionSource, createReviewRepairCodeExecutionSource } from "../src/domain/code-execution-source.js";
 import { digestValue } from "../src/domain/code-executor-contract.js";
 import {
   CodeJobChangePackageDispatcher,
@@ -20,7 +21,7 @@ import {
 const WORKSPACE_REVISION = "4".repeat(64);
 const SOURCE_REVISION = "5".repeat(64);
 
-function conflictAuthority() {
+function conflictAuthority(absent) {
   const gitTarget = {
     schemaVersion: 1,
     provider: "github",
@@ -58,7 +59,7 @@ function conflictAuthority() {
         headCommitOid: gitTarget.headRefOid,
         mergeBaseOid: "8".repeat(40),
         resultTreeOid: "9".repeat(40),
-        conflicts: [{ path: "src/app.js", mode: "100644" }],
+        conflicts: [{ path: "src/app.js", mode: "100644", ...(absent ? { absent } : {}) }],
         boundaryDigest: "a".repeat(64),
         evidenceDigest: "b".repeat(64),
         resultObjectDigest: "c".repeat(64),
@@ -70,17 +71,18 @@ function conflictAuthority() {
   return { inputBinding, executionSource };
 }
 
-function completedJob({ conflict = false } = {}) {
-  const authority = conflict ? conflictAuthority() : null;
+function completedJob({ conflict = false, repair = false, absent } = {}) {
+  const authority = conflict || repair ? conflictAuthority(absent) : null;
+  if (repair) authority.executionSource = createReviewRepairCodeExecutionSource({ inputBinding: authority.inputBinding, writablePaths: ["src"] });
   const grant = createCodeJobGrant({
-    schemaVersion: conflict ? 3 : 2,
+    schemaVersion: authority ? 3 : 2,
     proposalId: "work-intent-proposal-1",
     contentDigest: "a".repeat(64),
     policyVersion: 7,
     requestedBy: { roleId: "developer", workItemId: "work-1" },
     source: { assignmentId: "assignment-1", eventId: "event-1" },
     subject: {
-      id: conflict
+      id: authority
         ? "github:pr:acme/widgets#17"
         : "github:issue:acme/widgets#17",
       repository: "acme/widgets",
@@ -99,7 +101,7 @@ function completedJob({ conflict = false } = {}) {
     evidence: [],
     summary: "Fix the retry race",
     reason: "A trusted workflow event requested the change.",
-    allowedActions: [...CODE_JOB_ACTIONS_BY_OPERATION.modify],
+    allowedActions: authority ? codeJobActions("modify", authority.executionSource) : [...CODE_JOB_ACTIONS_BY_OPERATION.modify],
     writablePaths: conflict ? ["src/app.js"] : ["src"],
     requiredProfiles: [
       { id: "node-tests", configDigest: "b".repeat(64) },
@@ -352,6 +354,60 @@ test("dispatcher exports, creates, and acknowledges each event serially", async 
       packageDigest: manifest.packageDigest,
     });
   }
+});
+
+test("an unchanged repair package does not block the following real controlled commit", async () => {
+  const first = createCodeJobChangePackageEvent({ sequence: 1, previousDigest: null, job: completedJob({ repair: true }) });
+  const second = createCodeJobChangePackageEvent({ sequence: 2, previousDigest: first.eventDigest, job: completedJob({ conflict: true }) });
+  let setup, commits = 0;
+  setup = fixture([first, second], {
+    completedChangeExporter: { async export(request) {
+      const changes = exportedChangeSet();
+      return request.sessionId === first.exportRequest.sessionId
+        ? { ...changes, workspace: { ...changes.workspace, sourceRevision: WORKSPACE_REVISION }, created: [], modified: [], deleted: [] }
+        : changes;
+    } },
+    controlledCommitDelivery: { async deliver(request) {
+      commits++;
+      assert.equal(request.eventId, second.eventId);
+      return controlledCommitReceipt(second, createChangePackage(setup.state.drafts[1]).manifest);
+    } },
+  });
+  const result = await setup.dispatcher.runCycle();
+  assert.equal(result.acknowledged, 2);
+  assert.equal(result.unchanged, 1);
+  assert.equal(result.pending, 0);
+  assert.equal(commits, 1);
+  assert.equal(setup.source.state.acknowledgements[0].noChanges, true);
+  assert.equal(setup.source.state.acknowledgements[0].controlledCommit, undefined);
+  assert.ok(setup.source.state.acknowledgements[1].controlledCommit);
+});
+
+test("dispatcher preserves explicit retention for a two-parent merge and rejects it for other scopes", async () => {
+  const changes = exportedChangeSet();
+  const kept = [{ path: "src/app.js", beforeSha256: "8".repeat(64) }];
+  const completedChangeExporter = { async export() {
+    return { ...changes, workspace: { ...changes.workspace, sourceRevision: WORKSPACE_REVISION }, created: [], kept };
+  } };
+  const eventFor = options => createCodeJobChangePackageEvent({
+    sequence: 1, previousDigest: null, job: completedJob(options),
+  });
+  for (const options of [{}, { repair: true }, { conflict: true }, { conflict: true, absent: "ancestor" }]) {
+    const denied = fixture([eventFor(options)], { completedChangeExporter });
+    await assert.rejects(denied.dispatcher.runCycle(), { code: "CODE_JOB_COMPLETED_CHANGE_EXPORT_INVALID" });
+    assert.deepEqual(denied.state.drafts, []);
+  }
+  const event = eventFor({ conflict: true, absent: "head" });
+  const setup = fixture([event], { completedChangeExporter, controlledCommitDelivery: {
+    async deliver() {
+      const { manifest } = createChangePackage(setup.state.drafts[0]);
+      assert.deepEqual(manifest.changes.kept, kept);
+      return controlledCommitReceipt(event, manifest);
+    },
+  } });
+  const result = await setup.dispatcher.runCycle();
+  assert.equal(result.acknowledged, 1);
+  assert.ok(setup.source.state.acknowledgements[0].controlledCommit);
 });
 
 test("dispatcher commits a schema v3 event before ack while keeping source and Git authority narrow", async () => {

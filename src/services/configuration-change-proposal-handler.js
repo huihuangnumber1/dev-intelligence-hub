@@ -1,19 +1,13 @@
+import { requirePort, positiveInteger, nextAttemptAt, normalizeHandlerInput } from "./work-proposal-handler.js";
 import { normalizeConfigurationDocument } from "../domain/configuration-contract.js";
 import { normalizeWorkIntent } from "../domain/work-intent.js";
 import {
-  WORK_PROPOSAL_STATUSES,
   assertWorkProposalExactKeys,
-  isTerminalWorkProposalStatus,
-  normalizeBoundWorkProposal,
-  normalizeWorkProposalTimestamp,
-  safeWorkProposalInteger,
+  normalizeStoredWorkProposal,
   workProposalError,
 } from "../domain/work-proposal-contract.js";
 import { WorkProposalRunnerService } from "./work-proposal-runner.js";
 
-const ACTIVE_PROPOSAL_STATUSES = new Set(
-  WORK_PROPOSAL_STATUSES.filter((status) => !isTerminalWorkProposalStatus(status)),
-);
 const CONFIRMATION_STATUSES = new Set([
   "pending",
   "executing",
@@ -34,24 +28,6 @@ function invalidProposal(message = "配置变更工作提案无效") {
   return workProposalError("INVALID_CONFIGURATION_CHANGE_PROPOSAL", message);
 }
 
-function requirePort(value, methods, name) {
-  if (!value || methods.some((method) => typeof value[method] !== "function")) {
-    throw new TypeError(`${name} is invalid`);
-  }
-  return Object.freeze(
-    Object.fromEntries(
-      methods.map((method) => [method, value[method].bind(value)]),
-    ),
-  );
-}
-
-function positiveInteger(value, name, maximum) {
-  if (!Number.isSafeInteger(value) || value < 1 || value > maximum) {
-    throw new TypeError(`${name} is invalid`);
-  }
-  return value;
-}
-
 function ownErrorCode(error) {
   if (error === null || (typeof error !== "object" && typeof error !== "function")) {
     return null;
@@ -62,41 +38,10 @@ function ownErrorCode(error) {
     : null;
 }
 
-function normalizeClock(clock) {
-  let value;
-  try {
-    value = clock();
-  } catch (cause) {
-    throw new TypeError("clock failed", { cause });
-  }
-  return normalizeWorkProposalTimestamp(value, new TypeError("clock is invalid"));
-}
-
 function normalizeInput(value) {
   const error = invalidProposal();
-  assertWorkProposalExactKeys(
-    value,
-    ["proposal", "status", "attempt", "downstreamRef"],
-    error,
-  );
-  if (!ACTIVE_PROPOSAL_STATUSES.has(value.status)) throw error;
-  assertWorkProposalExactKeys(
-    value.proposal,
-    [
-      "proposalId",
-      "contentDigest",
-      "policyVersion",
-      "kind",
-      "requestedBy",
-      "source",
-      "binding",
-      "payload",
-    ],
-    error,
-  );
-  const { contentDigest, ...proposalContent } = value.proposal;
-  const proposal = normalizeBoundWorkProposal(proposalContent);
-  if (proposal.contentDigest !== contentDigest) throw error;
+  const input = normalizeHandlerInput(value, error);
+  const proposal = normalizeStoredWorkProposal(input.proposal, error);
   if (proposal.kind !== "configuration_change_proposal") throw error;
   assertWorkProposalExactKeys(
     proposal.binding,
@@ -109,19 +54,7 @@ function normalizeInput(value) {
     type: "propose_configuration_change",
     ...proposal.payload,
   });
-  return {
-    proposal,
-    intent,
-    status: value.status,
-    attempt: safeWorkProposalInteger(value.attempt, "attempt", {
-      minimum: 1,
-      error,
-    }),
-    downstreamRef:
-      value.downstreamRef === null || typeof value.downstreamRef === "string"
-        ? value.downstreamRef
-        : (() => { throw error; })(),
-  };
+  return { ...input, proposal, intent };
 }
 
 function ownScalar(object, segment) {
@@ -268,10 +201,6 @@ function normalizeConfirmation(value, input, draftRecord) {
     throw error;
   }
   return value;
-}
-
-function nextAttemptAt(clock, pollIntervalMs) {
-  return new Date(Date.parse(normalizeClock(clock)) + pollIntervalMs).toISOString();
 }
 
 function confirmationTransition(item, clock, pollIntervalMs, draftRecord) {

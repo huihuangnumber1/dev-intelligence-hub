@@ -16,22 +16,38 @@ const RUNTIME_METHODS = Object.freeze([
   "getSummary",
   "getRoleWorkloads",
   "listItems",
+  "trackedIssueIds",
+  "readItemProgress",
+  "readRepairDecisionBudget",
+  "readInternalReviewHandoff",
   "listClaimCandidates",
   "listPendingPullRequestSources",
   "listTimeline",
   "listOutbox",
   "readItemForReconciliation",
+  "readReviewAdoptionContext",
+  "readAutomaticRoleHandoffCandidates",
+  "canReconnectOwnPullRequest",
   "isAttentionRequestCurrent",
+  "areAttentionRequestsCurrent",
+  "readAttentionRequestRetirement",
   "isIntentDispatchCurrent",
   "verifyPullRequestExecutionBinding",
   "verifyPullRequestExecutionBindings",
   "readPullRequestExecutionContext",
+  "readPullRequestTaskContext",
+  "readAutomaticReviewAdmission",
+  "readCurrentAutomaticReviewWork",
   "intake",
   "retireInactiveIssues",
+  "retireAutomaticReviewTestingWork",
   "reconcilePullRequestSource",
   "reconcilePullRequestSourceBatch",
   "claim",
   "transition",
+  "recoverUnstartedReviewProposal",
+  "canRecoverUnstartedReviewProposal",
+  "controlModelRun",
   "scheduleRetry",
   "handoff",
   "complete",
@@ -41,7 +57,9 @@ const RUNTIME_METHODS = Object.freeze([
   "bindIntent",
   "ackIntent",
   "applyAttentionBatch",
+  "retrySystemMaintenanceQuestions",
   "applyProposalBatch",
+  "advanceIssueDelivery",
   "wakeCondition",
 ]);
 
@@ -95,6 +113,30 @@ function graphClaimAuthority(value) {
   }
 }
 
+// Only while this process owns the ledger exclusively and workers have not
+// started. TaskRunRegistry persists registration before invoking the model.
+async function resumeInterruptedPreparation(service, readExecutionControls, clock) {
+  const { items } = await service.listItems({ status: "working", limit: 64 });
+  const claims = items.filter(item => item.attempt === 1 && item.activeIntentId === null &&
+    item.decisionContext === null && item.currentTarget.type === "role" &&
+    item.ownerId === `configured-${item.currentTarget.id}`);
+  if (!claims.length) return;
+  let controls;
+  try {
+    controls = await readExecutionControls(claims.map(item => ({ kind: "work-item", taskId: item.itemId })));
+  } catch {
+    return; // Leave existing leases to expire if execution state is unavailable.
+  }
+  for (const item of claims) {
+    const run = controls.find(row => row.kind === "work-item" && row.taskId === item.itemId);
+    const retryAt = new Date(clock()).getTime() + 5_000;
+    if (run?.control !== null || !(Date.parse(item.leaseUntil) > retryAt)) continue;
+    await service.scheduleRetry({ itemId: item.itemId, expectedRevision: item.revision,
+      leaseId: item.leaseId, actorId: item.ownerId, consumeAttempt: false,
+      reason: "context_preparation_interrupted", availableAt: new Date(retryAt).toISOString() });
+  }
+}
+
 export async function createWorkLedgerRuntime({
   store,
   assignmentSource,
@@ -104,6 +146,11 @@ export async function createWorkLedgerRuntime({
   idFactory = randomUUID,
   limits,
   postCommitYield,
+  confirmationSettlementReader,
+  obsoleteCodeJobSettler,
+  hostContextRecoveryReader,
+  reviewTestingRetirementReader,
+  readExecutionControls,
   createCandidateProcessor = createWorkerWorkLedgerCandidateProcessor,
   createGuard = (options) => new ProcessExclusiveGuard(options),
 } = {}) {
@@ -179,8 +226,13 @@ export async function createWorkLedgerRuntime({
       ...(clock ? { clock } : {}),
       ...(limits ? { limits } : {}),
       ...(postCommitYield === undefined ? {} : { postCommitYield }),
+      ...(confirmationSettlementReader === undefined ? {} : { confirmationSettlementReader }),
+      ...(obsoleteCodeJobSettler === undefined ? {} : { obsoleteCodeJobSettler }),
+      ...(hostContextRecoveryReader === undefined ? {} : { hostContextRecoveryReader }),
+      ...(reviewTestingRetirementReader === undefined ? {} : { reviewTestingRetirementReader }),
     });
     await service.recover();
+    if (readExecutionControls) await resumeInterruptedPreparation(service, readExecutionControls, clock ?? Date.now);
     const graph = new WorkGraphStore({ ledger: service });
     const graphReader = graph.reader();
     const graphPlanner = graph.planner({
@@ -203,7 +255,7 @@ export async function createWorkLedgerRuntime({
     });
     const runtime = {
       graphReader: Object.freeze({
-        getSnapshot: () => admit(() => graphReader.getSnapshot()),
+        getSnapshot: (options) => admit(() => graphReader.getSnapshot(options)),
       }),
       graphBrowserReader: Object.freeze({
         getSnapshot: () =>

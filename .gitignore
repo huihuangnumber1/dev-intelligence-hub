@@ -6,6 +6,7 @@ validation-artifacts/
 node_modules/
 config.json
 config.local.json
+oct-host.json
 .env
 .env.local
 .review-runs/

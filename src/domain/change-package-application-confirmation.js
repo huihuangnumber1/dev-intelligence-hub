@@ -143,16 +143,6 @@ function normalizePlanInput(manifestValue, targetValue) {
   return { manifest, target, action: applicationAction(manifest, target) };
 }
 
-export function changePackageApplicationConfirmationId(
-  manifestValue,
-  optionsValue,
-) {
-  exactObject(optionsValue, ["requestedBy", "target"], "options");
-  const requestedBy = normalizeRequestedBy(optionsValue.requestedBy);
-  const { action } = normalizePlanInput(manifestValue, optionsValue.target);
-  return confirmationIdForAction(action, requestedBy);
-}
-
 function queuePlan(value) {
   try {
     const normalized = normalizeConfirmationPlan(value);

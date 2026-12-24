@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
 const INVALID_CONTROL = /[\u0000-\u001f\u007f]/;
+const INVALID_PROSE_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const DANGEROUS_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 const SAFE_ID = /^[A-Za-z0-9](?:[A-Za-z0-9._:/#-]{0,254}[A-Za-z0-9])?$/;
 const SAFE_TOKEN = /^[a-z0-9](?:[a-z0-9._-]{0,126}[a-z0-9])?$/;
@@ -118,10 +119,10 @@ function denseArray(value, maximum, { minimum = 0 } = {}) {
   return result;
 }
 
-function boundedText(value, name, maximumBytes, pattern = null, { empty = false } = {}) {
+function boundedText(value, name, maximumBytes, pattern = null, { empty = false, multiline = false } = {}) {
   if (
     typeof value !== "string" ||
-    INVALID_CONTROL.test(value) ||
+    (multiline ? INVALID_PROSE_CONTROL : INVALID_CONTROL).test(value) ||
     (!empty && value.trim().length === 0) ||
     Buffer.byteLength(value, "utf8") > maximumBytes ||
     (pattern !== null && !pattern.test(value))
@@ -296,7 +297,7 @@ function normalizeDelivery(value, limits) {
     revision: safeInteger(value.revision, "delivery.revision"),
     contractRevision: safeInteger(value.contractRevision, "delivery.contractRevision"),
     status: value.status,
-    summary: boundedText(value.summary, "delivery.summary", 16 * 1_024),
+    summary: boundedText(value.summary, "delivery.summary", 16 * 1_024, null, { multiline: true }),
     evidence,
   };
 }
@@ -866,159 +867,4 @@ export function validateWorkGraphTransition(previousValue, nextValue, optionsVal
     assertNoTerminalAncestor(nextTask, nextById);
   }
   return next;
-}
-
-function graphIndex(snapshot, options) {
-  const normalized = normalizeWorkGraphSnapshot(snapshot, options);
-  const byId = new Map(normalized.tasks.map((task) => [task.taskId, task]));
-  const children = new Map();
-  for (const task of normalized.tasks) {
-    const childIds = children.get(task.parentTaskId) ?? [];
-    childIds.push(task.taskId);
-    children.set(task.parentTaskId, childIds);
-  }
-  return { snapshot: normalized, byId, children };
-}
-
-function terminalAncestor(task, byId) {
-  let parentId = task.parentTaskId;
-  while (parentId !== null) {
-    const parent = byId.get(parentId);
-    if (TERMINAL_TASK_STATUSES.has(parent.status)) return parent.taskId;
-    parentId = parent.parentTaskId;
-  }
-  return null;
-}
-
-function pendingTasks(index) {
-  return index.snapshot.tasks.filter(({ status }) => status === "pending");
-}
-
-function blockingTaskIds(task, index) {
-  const blockers = task.dependsOn.filter(
-    (dependencyId) =>
-      !isSatisfiedTaskStatus(index.byId.get(dependencyId).status),
-  );
-  blockers.push(
-    ...(index.children.get(task.taskId) ?? []).filter(
-      (childId) => !isSettledChildTaskStatus(index.byId.get(childId).status),
-    ),
-  );
-  const ancestor = terminalAncestor(task, index.byId);
-  if (ancestor !== null) blockers.push(ancestor);
-  return [...new Set(blockers)].sort(compareText);
-}
-
-export function getReadyWorkGraphTaskIds(snapshot, options) {
-  const index = graphIndex(snapshot, options);
-  return deepFreeze(
-    pendingTasks(index)
-      .filter((task) => blockingTaskIds(task, index).length === 0)
-      .map(({ taskId }) => taskId)
-      .sort(compareText),
-  );
-}
-
-export function getBlockedWorkGraphTasks(snapshot, options) {
-  const index = graphIndex(snapshot, options);
-  return deepFreeze(
-    pendingTasks(index)
-      .map((task) => ({
-        taskId: task.taskId,
-        blockingTaskIds: blockingTaskIds(task, index),
-      }))
-      .filter(({ blockingTaskIds: blockers }) => blockers.length > 0)
-      .sort((left, right) => compareText(left.taskId, right.taskId)),
-  );
-}
-
-export function getParallelReadyWorkGraphTaskIds(snapshot, options) {
-  const index = graphIndex(snapshot, options);
-  const ready = pendingTasks(index).filter(
-    (task) => blockingTaskIds(task, index).length === 0,
-  );
-  const counts = new Map();
-  for (const task of ready) {
-    counts.set(task.parentTaskId, (counts.get(task.parentTaskId) ?? 0) + 1);
-  }
-  return deepFreeze(
-    ready
-      .filter((task) => counts.get(task.parentTaskId) > 1)
-      .map(({ taskId }) => taskId)
-      .sort(compareText),
-  );
-}
-
-export function deriveParentTaskOutcome(snapshot, taskId, options) {
-  const index = graphIndex(snapshot, options);
-  const normalizedTaskId = boundedText(taskId, "taskId", 256, SAFE_ID);
-  const parent = index.byId.get(normalizedTaskId);
-  if (!parent) {
-    throw graphError(
-      "WORK_GRAPH_TASK_NOT_FOUND",
-      `任务 ${normalizedTaskId} 不存在`,
-    );
-  }
-  const childTaskIds = index.children.get(normalizedTaskId) ?? [];
-  if (childTaskIds.length === 0) {
-    throw graphError(
-      "WORK_GRAPH_NOT_PARENT",
-      `任务 ${normalizedTaskId} 没有子任务`,
-    );
-  }
-  const children = childTaskIds.map((childId) => index.byId.get(childId));
-  const statusIds = (status) =>
-    children
-      .filter((task) => task.status === status)
-      .map(({ taskId: childId }) => childId)
-      .sort(compareText);
-  const completedTaskIds = statusIds("completed");
-  const failedTaskIds = statusIds("failed");
-  const cancelledTaskIds = statusIds("cancelled");
-  const supersededTaskIds = statusIds("superseded");
-  const activeTaskIds = children
-    .filter((task) =>
-      ["pending", "paused", "in_progress"].includes(task.status)
-    )
-    .map(({ taskId: childId }) => childId)
-    .sort(compareText);
-
-  let outcome = "pending";
-  if (parent.status === "cancelled") outcome = "cancelled";
-  else if (parent.status === "superseded") outcome = "superseded";
-  else if (parent.status === "failed" || failedTaskIds.length > 0) outcome = "failed";
-  else if (
-    cancelledTaskIds.length > 0 &&
-    cancelledTaskIds.length + supersededTaskIds.length === children.length
-  ) {
-    outcome = "cancelled";
-  } else if (
-    children.every(({ status }) => isSettledChildTaskStatus(status)) &&
-    parent.dependsOn.every(
-      (dependencyId) =>
-        isSatisfiedTaskStatus(index.byId.get(dependencyId).status),
-    ) &&
-    latestContractIsSatisfied(parent.acceptanceContracts, parent.deliveries)
-  ) {
-    outcome = "completed";
-  } else if (
-    parent.status === "in_progress" ||
-    children.some((task) => task.status !== "pending")
-  ) {
-    outcome = "partial";
-  }
-
-  return deepFreeze({
-    graphRevision: index.snapshot.revision,
-    graphContentDigest: index.snapshot.contentDigest,
-    taskId: parent.taskId,
-    taskRevision: parent.revision,
-    outcome,
-    childTaskIds: [...childTaskIds].sort(compareText),
-    completedTaskIds,
-    failedTaskIds,
-    cancelledTaskIds,
-    supersededTaskIds,
-    activeTaskIds,
-  });
 }

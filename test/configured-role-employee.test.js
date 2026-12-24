@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { ActionAdmissionGate } from "../src/lib/action-admission-gate.js";
+import { normalizeStructuredBrainRequest } from "../src/lib/structured-brain-request.js";
 import { EmployeeRegistry } from "../src/services/employee-registry.js";
 import { RoleWorkerDirectory } from "../src/services/role-worker-directory.js";
 import { BrainRouter } from "../src/services/brain-router.js";
 import { ConfiguredRoleEmployee } from "../src/services/configured-role-employee.js";
 import { RoleDecisionEngine } from "../src/services/role-decision-engine.js";
+import { coordinatorGoalControl } from "../src/domain/work-goal-ownership.js";
+import { MODEL_WORK_DECISION_JSON_SCHEMA } from "../src/domain/structured-brain-contract.js";
 
 class MemoryStore {
   constructor() {
@@ -198,6 +202,31 @@ function fakeDecisionEngine(
   return engine;
 }
 
+test('a role can defer a targeted decision without changing ordinary capacity waiting or role controls', async () => {
+  const requests = [], engine = fakeDecisionEngine('developer');
+  engine.withAdmission = async (request, operation) => { requests.push(request); return operation(); };
+  const employee = new ConfiguredRoleEmployee({ definition: definition('developer'),
+    permissions: permissions('complete'), brain: brain(), decisionEngine: engine,
+    store: new MemoryStore(), waitForModelCapacity: true });
+  const item = { itemId: 'targeted-task' };
+  let operations = 0;
+  await employee.withDecisionAdmission({ item }, async () => { operations++; });
+  assert.equal(requests[0].waitForCapacity, true);
+  await employee.withDecisionAdmission({ item, waitForCapacity: false }, async () => { operations++; });
+  assert.notEqual(requests[1].waitForCapacity, true);
+  assert.equal(operations, 2);
+  await assert.rejects(employee.withDecisionAdmission({ item, waitForCapacity: 'false' }, async () => {
+    assert.fail('invalid capacity options must not execute');
+  }), TypeError);
+  assert.equal(requests.length, 2);
+  const role = await employee.roleView();
+  await employee.control('pause', role.revision);
+  await assert.rejects(employee.withDecisionAdmission({ item, waitForCapacity: false }, async () => {
+    assert.fail('nonblocking admission cannot bypass a paused role');
+  }), { code: 'ROLE_PAUSED' });
+  assert.equal(requests.length, 2);
+});
+
 function assignedTask(eventType, suffix = "1") {
   const assignmentId = `assignment-${suffix}`;
   return {
@@ -212,13 +241,113 @@ function assignedTask(eventType, suffix = "1") {
   };
 }
 
-function deferred() {
-  let resolve;
-  const promise = new Promise((settle) => {
-    resolve = settle;
+function fixedDecisionEngine(roleId, decision) {
+  return new RoleDecisionEngine({ definition: definition(roleId),
+    permissions: permissions("complete", "handoff", "ask_user", "propose_github_review", "propose_code_action"), brain: brain(),
+    brainRouter: { describe: () => ({ singleAttempt: true, supportsReviewReading: true }), generate: async () => JSON.stringify(decision) },
   });
-  return { promise, resolve };
 }
+
+test("developer PR development cannot complete without review, including an already committed alleged fix", async () => {
+  for (const event of [
+    { eventType: "pull_request.owner_requested", payload: { workType: "development", headRefOid: "a".repeat(40) } },
+    { eventType: "pull_request.updated", payload: { relation: "authored", nextAction: "address_review", headRefOid: "a".repeat(40) } },
+    { eventType: "pull_request.updated", payload: { relation: "authored", nextAction: "fix_ci", headRefOid: "a".repeat(40) } },
+  ]) {
+    const engine = fixedDecisionEngine("developer", completeDecision());
+    await assert.rejects(engine.decide({ item: { event }, context: {
+      requirements: {}, code: { sourceEvent: event, existingRepair: { commitOid: "b".repeat(40) } },
+    } }), { code: "ROLE_DECISION_PR_REVIEW_REQUIRED" });
+  }
+});
+
+test("an existing-fix developer handoff remains internal through the PR engineer decision", async () => {
+  const event = { eventType: "pull_request.owner_requested", source: { provider: "local-owner" },
+    payload: { workType: "development", headRefOid: "a".repeat(40) } };
+  const input = { item: { event }, context: { requirements: {}, code: { sourceEvent: event,
+    internalReview: { kind: "developer_handoff", headRefOid: event.payload.headRefOid,
+      brief: "Existing commit is claimed to fix the review", evidence: ["developer-report-only"] } } } };
+  const external = completeDecision({ intent: { schemaVersion: 1, type: "propose_github_review",
+    summary: "Publish", reason: "Review complete", verdict: "approve", body: "ok", evidence: [] } });
+  await assert.rejects(fixedDecisionEngine("pr-engineer", external).decide(input), { code: "ROLE_DECISION_INTERNAL_REVIEW_ONLY" });
+  await assert.rejects(fixedDecisionEngine("pr-engineer", completeDecision()).decide(input), { code: "ROLE_DECISION_INTERNAL_REVIEW_EVIDENCE_REQUIRED" });
+  const internal = completeDecision(); internal.intent.evidence = [`head:${event.payload.headRefOid}`, "code-inspection", "actual-regression-report"];
+  assert.equal((await fixedDecisionEngine("pr-engineer", internal).decide(input)).intent.type, "complete");
+});
+
+test("PR development retains real requirements questions and ordinary non-PR completion", async () => {
+  const event = { eventType: "pull_request.owner_requested", payload: { workType: "development" } };
+  assert.equal((await fixedDecisionEngine("developer", askUserDecision()).decide({ item: { event },
+    context: { requirements: {}, code: { sourceEvent: event } } })).intent.type, "ask_user");
+  assert.equal((await fixedDecisionEngine("developer", completeDecision()).decide({ item: {},
+    context: { requirements: {} } })).intent.type, "complete");
+  const testing = { eventType: "pull_request.owner_requested", payload: { workType: "testing" } };
+  assert.equal((await fixedDecisionEngine("developer", completeDecision()).decide({ item: { event: testing },
+    context: { requirements: {}, code: { sourceEvent: testing } } })).intent.type, "complete");
+});
+
+test("internal own PR review rejects external publication and requires Head and repair evidence on completion", async () => {
+  const internalReview = { kind: "own_pr_repair", headRefOid: "a".repeat(40), feedbackDigest: "f".repeat(64),
+    publicationConfirmationId: "confirmation-push", controlledCommitEvidenceId: "controlled-repair" };
+  const event = { eventType: "pull_request.internal_review_requested", source: { provider: "internal-review-repair" },
+    payload: { internalReview, headRefOid: internalReview.headRefOid } };
+  const input = { item: { event }, context: { requirements: {}, code: { sourceEvent: event } } };
+  await assert.rejects(fixedDecisionEngine("pr-engineer", completeDecision()).decide(input),
+    { code: "ROLE_DECISION_INTERNAL_REVIEW_EVIDENCE_REQUIRED" });
+  const bound = completeDecision();
+  bound.intent.evidence = [`head:${internalReview.headRefOid}`, "controlled-commit:controlled-repair", "publication:confirmation-push"];
+  await assert.rejects(fixedDecisionEngine("pr-engineer", bound).decide(input), { code: "ROLE_DECISION_INTERNAL_REVIEW_FEEDBACK_REQUIRED" });
+  event.subject = { repository: "acme/repo", number: 42 };
+  input.context.code.originalRepairFeedback = { snapshotId: `repair-feedback-snapshot-${"d".repeat(64)}`, feedbackDigest: internalReview.feedbackDigest,
+    originalHeadRefOid: "b".repeat(40), reviewHeadRefOid: internalReview.headRefOid };
+  input.context.code.pullRequest = { reviewMaterial: { gitTarget: { schemaVersion: 1, provider: "github", sourceAccountId: "me",
+    baseRepository: "acme/repo", baseRefName: "main", baseRefOid: "c".repeat(40), headRepository: "acme/repo", headRefName: "fix", headRefOid: internalReview.headRefOid } } };
+  assert.equal((await fixedDecisionEngine("pr-engineer", bound).decide(input)).intent.type, "complete");
+  const external = completeDecision({ intent: { schemaVersion: 1, type: "propose_github_review", summary: "Publish",
+    reason: "Review complete", verdict: "approve", body: "ok", evidence: [] } });
+  await assert.rejects(fixedDecisionEngine("pr-engineer", external).decide(input),
+    { code: "ROLE_DECISION_INTERNAL_REVIEW_ONLY" });
+});
+
+test("owner goal controls validate fake provider output within the correction budget and isolate concurrent schemas", async () => {
+  const original = JSON.stringify(MODEL_WORK_DECISION_JSON_SCHEMA);
+  const calls = [];
+  const seen = new Map();
+  const contextFor = (root, child) => ({ requirements: { coordination: { goalControl: coordinatorGoalControl({
+    rootTaskId: root, parentTaskId: null, event: { source: { provider: "local-owner" }, eventType: "owner_request.created" },
+    childTaskIds: [child],
+  }) } } });
+  const engine = new RoleDecisionEngine({ definition: definition("orchestrator"), permissions: permissions("orchestrate"), brain: brain(),
+    brainRouter: { describe: () => ({}), async generate(request) {
+      calls.push(request);
+      const context = JSON.parse(request.messages[1].content);
+      const control = context.requirements.coordination.goalControl;
+      const count = (seen.get(control.rootTaskId) ?? 0) + 1;
+      seen.set(control.rootTaskId, count);
+      assert.ok(request.messages[0].content.includes(JSON.stringify(request.schema)), "the described schema must be this request's schema");
+      await Promise.resolve();
+      const result = orchestrationDecision();
+      result.intent.action.type = "cancel";
+      result.intent.action.sourceTaskId = control.rootTaskId === "root-a" && count === 1 ? control.rootTaskId : control.cancellableTaskIds[0];
+      return JSON.stringify(result);
+    } },
+  });
+  const [a, b] = await Promise.all([
+    engine.decide({ item: {}, context: contextFor("root-a", "child-a") }),
+    engine.decide({ item: {}, context: contextFor("root-b", "child-b") }),
+  ]);
+  assert.equal(a.intent.action.sourceTaskId, "child-a");
+  assert.equal(b.intent.action.sourceTaskId, "child-b");
+  assert.equal(calls.length, 3, "one invalid root control uses the existing correction attempt");
+  assert.equal(JSON.stringify(MODEL_WORK_DECISION_JSON_SCHEMA), original);
+  for (const request of calls) {
+    const control = JSON.parse(request.messages[1].content).requirements.coordination.goalControl;
+    const cancel = request.schema.properties.intent.oneOf.find(v => v.properties.type.const === "orchestrate")
+      .properties.action.oneOf.find(v => v.properties.type.const === "cancel");
+    assert.deepEqual(cancel.properties.sourceTaskId.enum, control.cancellableTaskIds);
+    assert.equal(Object.isFrozen(cancel.properties.sourceTaskId.enum), true);
+  }
+});
 
 test("RoleDecisionEngine classifies context, routes the configured brain, and normalizes output", async () => {
   const calls = [];
@@ -270,28 +399,13 @@ test("RoleDecisionEngine classifies context, routes the configured brain, and no
   assert.match(calls[0].messages[0].content, /untrusted|不可信/i);
   assert.match(
     calls[0].messages[0].content,
+    /PR development.*owner_requested.*latest.*Head.*existing.*fix.*handoff.*pr-review.*without.*owner.*confirmation/i,
+  );
+  assert.match(
+    calls[0].messages[0].content,
     /modify produces change-package.*verify produces test-report/i,
   );
-  assert.match(
-    calls[0].messages[0].content,
-    /prose-only specialist work.*text-report.*first return any submitted delivery/i,
-  );
-  assert.match(
-    calls[0].messages[0].content,
-    /Use decompose to create each new specialist child.*never assign a task to its current role/i,
-  );
-  assert.match(
-    calls[0].messages[0].content,
-    /dependsOn.*completed visible direct children/i,
-  );
-  assert.match(
-    calls[0].messages[0].content,
-    /pull_request\.owner_requested.*suggested capability.*decompose/i,
-  );
-  assert.match(
-    calls[0].messages[0].content,
-    /Never pause the current root merely to wait for normal child work/i,
-  );
+  assert.doesNotMatch(calls[0].messages[0].content, /Use decompose to create each new specialist child/);
   assert.match(
     calls[0].messages[0].content,
     /multiple compatible expected deliverables.*deliverableId|deliverableId.*multiple compatible expected deliverables/i,
@@ -302,60 +416,143 @@ test("RoleDecisionEngine classifies context, routes the configured brain, and no
   });
   assert.equal(engine.view().brain.remoteData.memory, false);
   assert.equal(
-    calls[0].sessionKey,
+    calls[0].admissionEntityKey,
     "github:pull_request:example/software#24256",
   );
 });
 
-test("RoleDecisionEngine reuses one entity session across roles and event revisions", async () => {
-  const sessionKeys = [];
-  const router = {
-    async generate(request) {
-      sessionKeys.push(request.sessionKey);
-      return JSON.stringify(completeDecision());
+test('developer CI capability metadata reaches the normal model request under existing code data policy', async () => {
+  const access = { schemaVersion: 1, availability: 'host_supports_bound_job_paging', discovery: 'get_state.ciSources',
+    reader: 'read_source', requiresExistingGrant: true, workspaceWriteProof: false };
+  const event = { eventType: 'pull_request.updated', subject: { repository: 'example/software', number: 42 }, payload: { nextAction: 'fix_ci' } };
+  let calls = 0, request;
+  const router = new BrainRouter({ providers: [{ id: 'remote-brain', remote: true,
+    async generate(value) { calls++; request = value; return JSON.stringify(askUserDecision()); } }] });
+  for (const codeAllowed of [true, false]) {
+    const engine = new RoleDecisionEngine({ definition: definition('developer'), permissions: permissions('ask_user', 'propose_code_action'),
+      brain: brain({ provider: 'remote-brain', remoteData: { requirements: true, code: codeAllowed, memory: false } }), brainRouter: router });
+    const run = () => engine.decide({ item: { event }, context: { requirements: {}, code: { sourceEvent: event, ciMaterialAccess: access } } });
+    if (codeAllowed) {
+      await run();
+      assert.deepEqual(JSON.parse(request.messages[1].content).code.ciMaterialAccess, access);
+    } else await assert.rejects(run());
+  }
+  assert.equal(calls, 1, 'disallowed code context must fail before provider admission');
+});
+
+test("Review Skill prompts pass provider input validation and preserve Markdown", async () => {
+  const body = "## 结论\n\n**通过**：完整检查当前代码，未发现阻塞缺陷。\n\n## QA 待验\n\n- 在界面确认年龄来源及边界值显示。";
+  const decision = completeDecision({
+    intent: {
+      schemaVersion: 1,
+      type: "propose_github_review",
+      verdict: "approve",
+      summary: "年龄来源代码评审通过，交 QA 验证",
+      reason: "未发现阻塞缺陷，界面回归由 QA 完成",
+      body,
+      evidence: ["完整检查当前变更和年龄来源调用链，界面实测未执行"],
     },
-    describe(config) {
-      return { ...config, remote: false };
+  });
+  let request;
+  const router = {
+    async generate(value) {
+      normalizeStructuredBrainRequest({
+        model: value.brain.model,
+        messages: value.messages,
+        schema: value.schema,
+      }, { maxRequestBytes: 2 * 1024 * 1024 });
+      request = value;
+      return JSON.stringify(decision);
+    },
+    describe() {
+      return { ...brain(), remote: false };
     },
   };
-  const developer = new RoleDecisionEngine({
+  const engine = new RoleDecisionEngine({
+    definition: definition("pr-engineer"),
+    permissions: permissions("propose_github_review"),
+    brain: brain(),
+    brainRouter: router,
+  });
+  const result = await engine.decide({
+    item: {},
+    context: { requirements: { title: "年龄来源" } },
+  });
+  assert.equal(result.intent.body, body);
+  const prompt = request.messages[0].content;
+  const skill = await readFile(
+    new URL("../src/skills/quick-pr-review/SKILL.md", import.meta.url),
+    "utf8",
+  );
+  assert.equal(
+    prompt.includes(skill), true,
+    "provider receives the complete packaged skill",
+  );
+
+  const otherRole = new RoleDecisionEngine({
     definition: definition("developer"),
     permissions: permissions("complete"),
     brain: brain(),
-    brainRouter: router,
-    contextFactory: async () => ({ requirements: { taskId: "task-1" } }),
-  });
-  const reviewer = new RoleDecisionEngine({
-    definition: definition("pr-engineer"),
-    permissions: permissions("complete"),
-    brain: brain(),
-    brainRouter: router,
-    contextFactory: async () => ({ requirements: { taskId: "task-2" } }),
-  });
-  const event = {
-    eventType: "issue.updated",
-    subject: {
-      repository: "example/product",
-      number: 12953,
-      title: "数据库保存问题",
-    },
-  };
-
-  await developer.decide({ item: { event }, trigger: "assigned" });
-  await reviewer.decide({
-    item: {
-      event: {
-        ...event,
-        eventType: "issue.commented",
+    brainRouter: {
+      ...router,
+      async generate(value) {
+        request = value;
+        return JSON.stringify(completeDecision());
       },
     },
-    trigger: "user_answered",
   });
+  await otherRole.decide({ item: {}, context: { requirements: {} } });
+  assert.equal(request.messages[0].content.includes(skill), false);
+});
 
-  assert.deepEqual(sessionKeys, [
-    "github:issue:example/product#12953",
-    "github:issue:example/product#12953",
-  ]);
+test("tester receives the packaged testing workflow without changing its allowed intents", async () => {
+  const requests = [];
+  const router = {
+    async generate(value) {
+      requests.push(value);
+      normalizeStructuredBrainRequest({ model: value.brain.model, messages: value.messages, schema: value.schema }, { maxRequestBytes: 2 * 1024 * 1024 });
+      return JSON.stringify(completeDecision());
+    },
+    describe() { return { ...brain(), remote: false }; },
+  };
+  for (const roleId of ["tester", "developer"]) {
+    const engine = new RoleDecisionEngine({
+      definition: definition(roleId), permissions: permissions("complete"), brain: brain(), brainRouter: router,
+    });
+    await engine.decide({ item: {}, context: { requirements: {} } });
+  }
+  const skill = await readFile(new URL("../src/skills/controlled-testing/SKILL.md", import.meta.url), "utf8");
+  assert.equal(requests[0].messages[0].content.includes(skill), true);
+  assert.equal(requests[1].messages[0].content.includes(skill), false);
+  assert.deepEqual(requests[0].schema, requests[1].schema);
+});
+
+test("one PR keeps development history across fixes and isolates review and QA by Head", async () => {
+  const calls = [];
+  const provider = {
+    id: "local-brain", remote: false, supportsEntitySessions: true, sessionIsolationKey: "account",
+    async withAdmission(_request, operation) { return operation(); },
+    async generate(request) {
+      calls.push(request);
+      return JSON.stringify(completeDecision());
+    },
+  };
+  const run = async (roleId, head, itemId = "goal-1") => {
+    const engine = new RoleDecisionEngine({ definition: definition(roleId), permissions: permissions("complete"),
+      brain: brain(), brainRouter: new BrainRouter({ providers: [provider] }) });
+    const event = { eventType: "pull_request.updated", subject: { repository: "Example/Product", number: 42 },
+      payload: { headRefOid: head.repeat(40) } };
+    await engine.decide({ item: { itemId, event }, context: { requirements: {}, code: { sourceEvent: event } } });
+    return calls.at(-1).sessionKey;
+  };
+  const development = await run("developer", "a");
+  const review = await run("pr-engineer", "a");
+  assert.equal(await run("developer", "b"), development);
+  assert.equal(await run("pr-engineer", "a"), review);
+  const histories = [development, review, await run("pr-engineer", "b"), await run("tester", "a"),
+    await run("tester", "b"), await run("developer", "b", "goal-2")];
+  assert.equal(new Set(histories).size, histories.length);
+  assert.ok(calls.every(call => call.admissionEntityKey === "github:pull_request:example/product#42"));
 });
 
 test("RoleDecisionEngine checks its configured provider without generating a decision", async () => {
@@ -386,7 +583,8 @@ test("RoleDecisionEngine checks its configured provider without generating a dec
 
   assert.equal(generateCalls, 0);
   assert.equal(availabilityCalls.length, 1);
-  assert.deepEqual(availabilityCalls[0].config, configuredBrain);
+  assert.deepEqual(availabilityCalls[0].config, { ...configuredBrain,
+    remoteData: { ...configuredBrain.remoteData, dingtalk: false } });
   assert.strictEqual(availabilityCalls[0].options.signal, controller.signal);
 });
 
@@ -429,6 +627,58 @@ test("RoleDecisionEngine uses supplied trusted context without invoking its lega
     engine.decide({ context: { secret: { value: true } } }),
     /role context is invalid/,
   );
+});
+
+test("RoleDecisionEngine admits a bounded UTF-8 review preview while retaining total size and text checks", async () => {
+  const requests = [];
+  const engine = new RoleDecisionEngine({
+    definition: definition("pr-engineer"),
+    permissions: permissions("complete"),
+    brain: brain(),
+    brainRouter: {
+      describe() { return { ...brain(), remote: false }; },
+      async generate(request) {
+        requests.push(request);
+        return JSON.stringify(completeDecision());
+      },
+    },
+  });
+  const patch = "变".repeat(22_000);
+  const context = { requirements: {}, code: { pullRequest: { reviewMaterial: { patch } } } };
+  await engine.decide({ context });
+  assert.equal(JSON.parse(requests[0].messages[1].content).code.pullRequest.reviewMaterial.patch, patch);
+  await assert.rejects(
+    engine.decide({ context: { requirements: {}, code: { patch, otherText: patch } } }),
+    { code: "ROLE_CONTEXT_TOO_LARGE" },
+  );
+  await assert.rejects(
+    engine.decide({ context: { requirements: {}, code: { patch: "invalid\u0000text" } } }),
+    /role context contains invalid text/u,
+  );
+  assert.equal(requests.length, 1, "invalid contexts must never reach the model");
+});
+
+test("RoleDecisionEngine cannot approve an incomplete preview without complete review reading", async () => {
+  for (const roleId of ["pr-engineer", "orchestrator"])
+  for (const [verdict, material, rejects] of [
+    ["approve", { patchTruncated: true, filesTruncated: false }, true],
+    ["approve", { patchTruncated: false, filesTruncated: true }, true],
+    ["approve", undefined, true],
+    ["approve", { patchTruncated: false, filesTruncated: false }, false],
+    ["comment", { patchTruncated: true, filesTruncated: true }, false],
+  ]) {
+    const decision = completeDecision({ intent: { schemaVersion: 1, type: "propose_github_review",
+      summary: "Review current Head", reason: "Observed change", verdict, body: "Review evidence", evidence: ["head:current"] } });
+    const engine = new RoleDecisionEngine({
+      definition: definition(roleId), permissions: permissions("propose_github_review"), brain: brain(),
+      brainRouter: { describe: () => ({ ...brain(), singleAttempt: true, supportsReviewReading: false }),
+        generate: async () => JSON.stringify(decision) },
+    });
+    const pending = engine.decide({ context: { requirements: {}, code: { pullRequest: material === undefined
+      ? { contextTruncated: true, comments: [], reviews: [], reviewThreads: [] } : { reviewMaterial: material } } } });
+    if (rejects) await assert.rejects(pending, { code: "ROLE_DECISION_PR_REVIEW_INCOMPLETE" });
+    else assert.equal((await pending).intent.verdict, verdict);
+  }
 });
 
 test("RoleDecisionEngine rejects intents outside the independent role permissions", async () => {
@@ -618,6 +868,155 @@ test("RoleDecisionEngine rejects premature completion of initial structured PR t
   assert.equal(result.intent.action.capability, "development");
 });
 
+function externalRereviewContext(children = []) {
+  return {
+    requirements: { coordination: { directChildren: children } },
+    code: { sourceEvent: {
+      eventType: "pull_request.owner_requested",
+      source: { provider: "local-owner" },
+      payload: { workType: "general", nextAction: "rereview", suggestedCapability: "pr-review",
+        expectedHeadRefOid: "a".repeat(40) },
+    } },
+  };
+}
+
+function oneResponseEngine(roleId, result) {
+  return new RoleDecisionEngine({ definition: definition(roleId),
+    permissions: permissions("complete", "orchestrate", "submit_delivery", "propose_github_review"), brain: brain(),
+    brainRouter: { describe: () => ({ singleAttempt: true }), generate: async () => JSON.stringify(result) } });
+}
+
+test("external rereview requires a required authoritative contract and accepted publication before root completion", async (t) => {
+  for (const invalidKind of ["text-report", "test-report"]) {
+    await t.test(`reject ${invalidKind} decomposition`, async () => {
+      const result = triageDecompositionDecision("pr-review");
+      result.intent.action.acceptanceContract.expectedDeliverables[0].kind = invalidKind;
+      await assert.rejects(oneResponseEngine("orchestrator", result).decide({ context: externalRereviewContext() }),
+        { code: "ROLE_DECISION_TRIAGE_CONTRACT_VIOLATION" });
+    });
+  }
+  const accepted = { status: "completed", responsibility: { type: "role", id: "pr-engineer" },
+    hasAcceptedRequiredReview: true, deliverables: [{ kind: "github-review", required: true, state: "accepted" }] };
+  for (const child of [
+    { ...accepted, hasAcceptedRequiredReview: false, deliverables: [{ ...accepted.deliverables[0], kind: "text-report" }] },
+    { ...accepted, hasAcceptedRequiredReview: false, deliverables: [{ ...accepted.deliverables[0], required: false }] },
+    { ...accepted, hasAcceptedRequiredReview: false, deliverables: [{ ...accepted.deliverables[0], state: "submitted" }] },
+    { ...accepted, hasAcceptedRequiredReview: false, deliverables: [{ ...accepted.deliverables[0], state: "none" }] },
+    { ...accepted, hasAcceptedRequiredReview: false, deliverables: [] },
+    { ...accepted, status: "in_progress" },
+    { ...accepted, responsibility: { type: "role", id: "developer" } },
+    { ...accepted, hasAcceptedRequiredReview: "true" },
+    { ...accepted, hasAcceptedRequiredReview: undefined },
+  ]) {
+    if (child.hasAcceptedRequiredReview === undefined) delete child.hasAcceptedRequiredReview;
+    await assert.rejects(oneResponseEngine("orchestrator", completeDecision()).decide({ context: externalRereviewContext([child]) }),
+      { code: "ROLE_DECISION_TRIAGE_CONTRACT_VIOLATION" });
+  }
+  assert.equal((await oneResponseEngine("orchestrator", completeDecision()).decide({ context: externalRereviewContext([accepted]) })).intent.type, "complete");
+});
+
+test("external rereview permits an auxiliary specialist child while preserving authoritative completion", async () => {
+  const original = { taskId: "existing-review", status: "in_progress",
+    responsibility: { type: "role", id: "pr-engineer" }, hasAcceptedRequiredReview: false };
+  const context = externalRereviewContext([original]);
+  const result = triageDecompositionDecision("testing");
+  result.intent.action.acceptanceContract.expectedDeliverables[0].kind = "text-report";
+  const decision = await oneResponseEngine("orchestrator", result).decide({ context });
+  assert.equal(decision.intent.action.capability, "testing");
+  assert.deepEqual(context.requirements.coordination.directChildren, [original]);
+  await assert.rejects(oneResponseEngine("orchestrator", completeDecision()).decide({ context }),
+    { code: "ROLE_DECISION_TRIAGE_CONTRACT_VIOLATION" });
+  const review = triageDecompositionDecision("pr-review");
+  review.intent.action.acceptanceContract.expectedDeliverables[0].kind = "text-report";
+  await assert.rejects(oneResponseEngine("orchestrator", review).decide({ context }),
+    { code: "ROLE_DECISION_TRIAGE_CONTRACT_VIOLATION" });
+});
+
+test("a legacy coordinator child does not inherit the root Review completion rule", async () => {
+  const context = externalRereviewContext();
+  delete context.requirements.coordination;
+  context.requirements.currentTask = { parentTaskId: "review-root", acceptanceContract: {
+    expectedDeliverables: [{ deliverableId: "diagnosis", kind: "text-report", required: true }],
+  } };
+  // Decision scope is distinct from delivery acceptance. The ledger still
+  // requires the child's accepted delivery before completing its contract.
+  const decision = await oneResponseEngine("orchestrator", completeDecision()).decide({ context });
+  assert.equal(decision.intent.type, "complete");
+});
+
+test("contracted external reviewer proposes publication with its exact deliverable and Head", async () => {
+  const context = externalRereviewContext();
+  delete context.requirements.coordination;
+  context.requirements.currentTask = { acceptanceContract: {
+    expectedDeliverables: [{ deliverableId: "review-result", kind: "review-report", required: true }],
+  } };
+  const publish = completeDecision({ intent: { schemaVersion: 1, type: "propose_github_review",
+    summary: "Review completed", reason: "Full current diff read", verdict: "comment", body: "Review findings",
+    deliverableId: "review-result", evidence: [`head:${"a".repeat(40)}`] } });
+  assert.equal((await oneResponseEngine("pr-engineer", publish).decide({ context })).intent.type, "propose_github_review");
+  const unverifiedReview = deliveryDecision(); unverifiedReview.intent.deliverableId = "review-result";
+  for (const result of [completeDecision(), unverifiedReview,
+    { ...publish, intent: { ...publish.intent, deliverableId: "other" } },
+    { ...publish, intent: { ...publish.intent, evidence: [`head:${"b".repeat(40)}`] } },
+  ]) {
+    await assert.rejects(oneResponseEngine("pr-engineer", result).decide({ context }),
+      { code: "ROLE_DECISION_TRIAGE_CONTRACT_VIOLATION" });
+  }
+  context.code.internalReview = { kind: "developer_handoff" };
+  context.code.sourceEvent.payload.headRefOid = "a".repeat(40);
+  const local = completeDecision(); local.intent.evidence = [`head:${"a".repeat(40)}`];
+  assert.equal((await oneResponseEngine("pr-engineer", local).decide({ context })).intent.type, "complete");
+});
+
+test("RoleDecisionEngine asks for one orchestration reason and derives the internal wrapper", async () => {
+  const response = orchestrationDecision();
+  delete response.intent.reason;
+  const requests = [];
+  const engine = new RoleDecisionEngine({
+    definition: definition("orchestrator"), permissions: permissions("orchestrate"), brain: brain(),
+    brainRouter: { describe: () => ({ singleAttempt: true }), async generate(request) {
+      requests.push(request);
+      return JSON.stringify(response);
+    } },
+  });
+  const result = await engine.decide();
+  assert.deepEqual(result, orchestrationDecision());
+  assert.equal(requests.length, 1);
+  const prompt = requests[0].messages[0].content;
+  assert.match(prompt, /prose-only specialist work.*text-report.*first return any submitted delivery/i);
+  assert.match(prompt, /Use decompose to create each new specialist child.*never assign a task to its current role/i);
+  assert.match(prompt, /dependsOn.*completed visible direct children/i);
+  assert.match(prompt, /pull_request\.owner_requested.*suggested capability.*decompose/i);
+  assert.match(prompt, /Never pause the current root merely to wait for normal child work/i);
+  const schema = requests[0].schema.properties.intent.oneOf.find(variant => variant.properties?.type?.const === "orchestrate");
+  assert.equal(Object.hasOwn(schema.properties, "reason"), false);
+  assert.equal(schema.required.includes("reason"), false);
+  assert.ok(schema.properties.action.oneOf.every(action => action.required.includes("reason")));
+});
+
+test("RoleDecisionEngine accepts the model child work shape without another model call", async () => {
+  const expected = triageDecompositionDecision();
+  const response = structuredClone(expected);
+  const action = response.intent.action;
+  delete response.intent.reason;
+  for (const key of ["capability", "dependsOn", "acceptanceContract"]) {
+    action.work[key] = action[key]; delete action[key];
+  }
+  const requests = [];
+  const engine = new RoleDecisionEngine({
+    definition: definition("orchestrator"), permissions: permissions("orchestrate"), brain: brain(),
+    brainRouter: { describe: () => ({ singleAttempt: true }), async generate(request) {
+      requests.push(request); return JSON.stringify(response);
+    } },
+  });
+  assert.deepEqual(await engine.decide(), expected);
+  assert.equal(requests.length, 1);
+  const orchestration = requests[0].schema.properties.intent.oneOf.find(v => v.properties?.type?.const === "orchestrate");
+  const decompose = orchestration.properties.action.oneOf.find(v => v.properties.type.const === "decompose");
+  assert.ok(decompose.properties.work.required.includes("acceptanceContract"));
+  assert.match(requests[0].messages[0].content, /title, description, capability, dependsOn and acceptanceContract together in intent\.action\.work/);
+});
+
 test("RoleDecisionEngine explains and repairs the orchestration reason binding", async () => {
   const invalid = orchestrationDecision();
   invalid.intent.reason = "wrapper reason differs";
@@ -642,8 +1041,8 @@ test("RoleDecisionEngine explains and repairs the orchestration reason binding",
 
   assert.equal(result.intent.action.type, "pause");
   assert.equal(requests.length, 2);
-  assert.match(requests[0].messages[0].content, /exactly identical/);
-  assert.match(requests[1].messages.at(-1).content, /exactly equal/);
+  assert.match(requests[0].messages[0].content, /reason once in intent\.action\.reason/);
+  assert.match(requests[1].messages.at(-1).content, /omit intent\.reason/);
 });
 
 test("RoleDecisionEngine retries one invalid structured response without replaying it", async () => {
@@ -717,8 +1116,8 @@ test("RoleDecisionEngine admits each provider request without holding the gate f
   const digest = (value) => value.repeat(64);
   const gate = new ActionAdmissionGate();
   gate.bindEffective({ version: 1, configurationDigest: digest("a") });
-  const responses = [deferred(), deferred()];
-  const bothEntered = deferred();
+  const responses = [Promise.withResolvers(), Promise.withResolvers()];
+  const bothEntered = Promise.withResolvers();
   let generateCalls = 0;
   const engine = new RoleDecisionEngine({
     definition: definition("developer"),
@@ -769,7 +1168,7 @@ test("RoleDecisionEngine admits each provider request without holding the gate f
 });
 
 test("RoleDecisionEngine forwards cancellation and rejects a late provider result", async () => {
-  const pending = deferred();
+  const pending = Promise.withResolvers();
   let providerInput = null;
   const router = new BrainRouter({
     providers: [{
@@ -974,7 +1373,7 @@ test("task brain is safely projected while non-task activity keeps routine routi
     provider: "remote-task-brain",
     model: "high-capability-model",
     remote: true,
-    remoteData: { requirements: true, code: true, memory: false },
+    remoteData: { requirements: true, code: true, memory: false, dingtalk: false },
   });
 
   const decision = await employee.decide({ item: { itemId: "work-1" } });
@@ -1283,9 +1682,73 @@ test("a configured role exposes a bounded work-cycle outcome summary", async () 
   assert.equal(JSON.stringify(view).includes("private-item"), false);
 });
 
+test('a continuation observer cannot attribute another task or ambiguous work outcomes to its target', async t => {
+  for (const variant of ['other-task', 'duplicate', 'failed-stage', 'missing-code']) await t.test(variant, async () => {
+    const target = { itemId: 'work-target', fingerprint: 'a'.repeat(64) };
+    const entry = { itemId: target.itemId, status: 'decision_deferred', code: 'PR_FACTS_STALE' };
+    if (variant === 'other-task') entry.itemId = 'other-task';
+    if (variant === 'missing-code') delete entry.code;
+    const employee = new ConfiguredRoleEmployee({ definition: definition('orchestrator'), permissions: permissions('complete'),
+      brain: brain(), decisionEngine: fakeDecisionEngine('orchestrator'), store: new MemoryStore(),
+      onRun: async () => ({ stages: { work: { ok: variant !== 'failed-stage', result: {
+        outcomes: variant === 'duplicate' ? [entry, { ...entry }] : [entry] } } } }) });
+    const observed = [];
+    await employee.run({ continuationTarget: target, onContinuationOutcome: value => { observed.push(value); } });
+    assert.deepEqual(observed, [null]);
+    await employee.run({ onContinuationOutcome: () => { assert.fail('routine work has no continuation target'); } });
+  });
+});
+
+test('a role exposes automatic verification recovery failures even when its work scan is empty', async () => {
+  const employee = new ConfiguredRoleEmployee({ definition: definition('developer'), permissions: permissions('complete'),
+    brain: brain(), decisionEngine: fakeDecisionEngine('developer'), store: new MemoryStore(),
+    onRun: async () => ({ stages: {
+      work: { ok: true, result: { scanned: 0, workAttempts: 0, outcomes: [] } },
+      own_pr_material_recovery: { ok: true, result: { verificationRecovery: {
+        scanned: 1, requeued: 0, failed: 1, lastFailure: 'OWN_PR_REPAIR_OBJECT_PREFLIGHT_FAILED',
+      } } },
+    } }),
+  });
+  await employee.run({ trigger: 'scheduled' });
+  assert.equal((await employee.roleView()).lastRun.summary,
+    '扫描 0 项，尝试 0 项；验证准备恢复：扫描 1 项，入队 0 项，失败 1 项（OWN_PR_REPAIR_OBJECT_PREFLIGHT_FAILED）');
+});
+
+test('verification recovery summaries remain bounded and omit unsafe diagnostic data', async t => {
+  for (const scenario of ['zero', 'requeued', 'unsafe-code', 'malformed-count', 'accessor', 'long-work-summary']) await t.test(scenario, async () => {
+    const store = new MemoryStore(), recovery = { scanned: 1, requeued: 0, failed: 0, privateTarget: 'private-recovery-target' };
+    let getters = 0;
+    if (scenario === 'zero') recovery.scanned = 0;
+    if (scenario === 'requeued') recovery.requeued = 1;
+    if (scenario === 'unsafe-code') recovery.lastFailure = 'token=private-recovery-target\nunsafe';
+    if (scenario === 'malformed-count') recovery.scanned = -1;
+    if (scenario === 'accessor') Object.defineProperty(recovery, 'lastFailure', { enumerable: true, get() { getters++; throw new Error('must not read'); } });
+    if (scenario === 'long-work-summary') recovery.lastFailure = 'X'.repeat(128);
+    const options = { definition: definition('developer'), permissions: permissions('complete'), brain: brain(),
+      decisionEngine: fakeDecisionEngine('developer'), store,
+      onRun: async () => ({ stages: {
+        work: { ok: true, result: { scanned: 1, workAttempts: 1,
+          outcomes: scenario === 'long-work-summary' ? Array.from({ length: 8 }, (_, index) => ({ status: `outcome_${index}`, code: 'Y'.repeat(128) })) : [] } },
+        own_pr_material_recovery: { ok: true, result: { verificationRecovery: recovery } },
+      } }),
+    };
+    const employee = new ConfiguredRoleEmployee(options);
+    await employee.run({ trigger: 'scheduled' });
+    const view = await employee.roleView(), summary = view.lastRun.summary;
+    assert.equal(getters, 0);
+    assert.ok(Buffer.byteLength(summary, 'utf8') <= 512);
+    assert.equal(summary.includes('private-recovery-target'), false);
+    assert.equal(summary.includes('验证准备恢复'), !['malformed-count', 'accessor'].includes(scenario));
+    if (scenario === 'zero') assert.ok(summary.includes('验证准备恢复：扫描 0 项'));
+    if (scenario === 'requeued') assert.ok(summary.includes('入队 1 项'));
+    if (scenario === 'long-work-summary') assert.ok(summary.endsWith(`（${'X'.repeat(128)}）`));
+    assert.equal((await new ConfiguredRoleEmployee(options).roleView()).lastRun.summary, summary);
+  });
+});
+
 test("an employee run forwards its shutdown signal and performs no state write after abort", async () => {
   const store = new MemoryStore();
-  const started = deferred();
+  const started = Promise.withResolvers();
   let observedSignal = null;
   const employee = new ConfiguredRoleEmployee({
     definition: definition("developer"),
@@ -1364,7 +1827,7 @@ test("pausing a role invalidates a task-brain decision already in flight", async
   await assert.rejects(deciding, (error) => error.code === "ROLE_PAUSED");
 });
 
-test("onRun self-control fails explicitly instead of deadlocking the role queue", async () => {
+test("onRun can persist a pause without waiting for its own role queue", async () => {
   const store = new MemoryStore();
   let employee;
   employee = new ConfiguredRoleEmployee({
@@ -1379,12 +1842,43 @@ test("onRun self-control fails explicitly instead of deadlocking the role queue"
     },
   });
 
-  await assert.rejects(
-    employee.run({ trigger: "manual" }),
-    (error) => error.code === "ROLE_RUN_IN_PROGRESS",
-  );
+  await employee.run({ trigger: "manual" });
   assert.equal(employee.running, null);
-  assert.equal((await employee.view()).lastErrorCode, "ROLE_RUN_IN_PROGRESS");
+  assert.equal((await employee.roleView()).paused, true);
+  assert.equal((await employee.view()).lastErrorCode, "");
+});
+
+test('coordination failures retain bounded stage and cause codes for automatic recovery diagnosis', async () => {
+  const store = new MemoryStore();
+  const failure = Object.assign(new Error('private provider response'), {
+    code: 'WORK_COORDINATION_STAGE_FAILED', stage: 'work', causeCodes: ['ORCHESTRATOR_CONTEXT_STALE'],
+  });
+  const employee = new ConfiguredRoleEmployee({ definition: definition('orchestrator'),
+    permissions: permissions('complete'), brain: brain(), decisionEngine: fakeDecisionEngine('orchestrator'),
+    store, onRun: async () => { throw failure; } });
+  await assert.rejects(employee.run({ trigger: 'scheduled' }), e => e === failure);
+  const persisted = await store.read('configured-role-orchestrator-state');
+  assert.match(persisted.lastRun.summary, /work.*ORCHESTRATOR_CONTEXT_STALE/);
+  assert.doesNotMatch(JSON.stringify(persisted), /private provider response/);
+});
+
+test('failure diagnostics preserve original errors without invoking accessor properties', async (t) => {
+  let getterCalls = 0;
+  const accessors = Object.assign(new Error('private'), { stage: 'work' });
+  for (const name of ['causeCodes', 'errors']) Object.defineProperty(accessors, name, { get() { getterCalls += 1; throw new Error('accessed'); } });
+  const { proxy, revoke } = Proxy.revocable({}, {}); revoke();
+  for (const [name, failure] of [['accessors', accessors], ['revoked-proxy', proxy]]) {
+    await t.test(name, async () => {
+      const store = new MemoryStore();
+      const employee = new ConfiguredRoleEmployee({ definition: definition('tester'), permissions: permissions('complete'),
+        brain: brain(), decisionEngine: fakeDecisionEngine('tester'), store, onRun: async () => { throw failure; } });
+      let caught;
+      try { await employee.run({ trigger: 'scheduled' }); } catch (error) { caught = error; }
+      assert.equal(caught, failure);
+      assert.equal((await store.read('configured-role-tester-state')).lastErrorCode, 'ROLE_RUN_FAILED');
+    });
+  }
+  assert.equal(getterCalls, 0);
 });
 
 test("persisted failures and public state never contain provider secrets", async () => {
@@ -1411,4 +1905,41 @@ test("persisted failures and public state never contain provider secrets", async
   assert.equal(view.lastErrorCode, "REMOTE_PROVIDER_FAILED");
   assert.equal(JSON.stringify(view).includes(secret), false);
   assert.equal(JSON.stringify(persisted).includes(secret), false);
+});
+
+
+test("PR decisions send the pinned target and complete feedback binding to a CLI reader instead of treating preview truncation as final", async () => {
+  const gitTarget = { schemaVersion: 1, provider: "github", sourceAccountId: "reviewer", baseRepository: "acme/repo", baseRefName: "main", baseRefOid: "a".repeat(40), headRepository: "acme/repo", headRefName: "feature", headRefOid: "b".repeat(40) };
+  let request;
+  const engine = new RoleDecisionEngine({ definition: definition("pr-engineer"), permissions: permissions("complete", "propose_github_review"), brain: brain(), brainRouter: {
+    describe() { return { ...brain(), remote: false, supportsReviewReading: true }; },
+    async generate(value) { request = value; return JSON.stringify(completeDecision()); },
+  } });
+  const context = { requirements: { currentTask: { taskId: "review-task" } }, code: { sourceEvent: { subject: { number: 42 } },
+    pullRequest: { materialDigest: "c".repeat(64), reviewMaterial: { gitTarget, patchTruncated: true, filesTruncated: true } } } };
+  await engine.decide({ item: assignedTask(), context });
+  assert.deepEqual(request.reviewTarget, { gitTarget, pullRequestNumber: 42, feedbackSnapshot: { taskId: "review-task", materialDigest: "c".repeat(64) } });
+  assert.match(request.messages[0].content, /Use the pr_review read-only tools/);
+  normalizeStructuredBrainRequest({ model: request.brain.model, messages: request.messages, schema: request.schema, reviewTarget: request.reviewTarget }, { maxRequestBytes: 2 * 1024 * 1024 });
+  request = null;
+  delete context.code.pullRequest.materialDigest;
+  await assert.rejects(engine.decide({ item: assignedTask(), context }), { code: "PR_REVIEW_READ_FEEDBACK_UNAVAILABLE" });
+  assert.equal(request, null, "incomplete feedback fails before another model call");
+});
+
+test("Review reuse requires a host candidate and the complete native material reading boundary", async () => {
+  const gitTarget = { schemaVersion: 1, provider: "github", sourceAccountId: "reviewer", baseRepository: "acme/repo", baseRefName: "main",
+    baseRefOid: "a".repeat(40), headRepository: "acme/repo", headRefName: "fix", headRefOid: "b".repeat(40) };
+  const publicationReuse = { candidateId: "review-publication-candidate-" + "c".repeat(64), materialDigest: "d".repeat(64), coverageDigest: "e".repeat(64) };
+  const decision = completeDecision({ intent: { schemaVersion: 1, type: "propose_github_review", summary: "Adopt verified Review",
+    reason: "Current materials assessed", verdict: "approve", body: "Local current coverage assessment", evidence: ["head:bbbbbbbb"], publicationReuse } });
+  const engine = fixedDecisionEngine("pr-engineer", decision);
+  const context = { requirements: { currentTask: { taskId: "review-task" } }, code: { sourceEvent: { subject: { number: 42 } },
+    pullRequest: { materialDigest: publicationReuse.materialDigest, reviewMaterial: { gitTarget } } } };
+  await assert.rejects(engine.decide({ item: assignedTask(), context }), { code: "ROLE_DECISION_REVIEW_REUSE_UNAVAILABLE" });
+  context.code.reviewPublicationReuse = { complete: true, candidates: [{ ...publicationReuse, verdict: "approve" }] };
+  assert.equal((await engine.decide({ item: assignedTask(), context })).intent.publicationReuse.candidateId, publicationReuse.candidateId);
+  const noRead = new RoleDecisionEngine({ definition: definition("pr-engineer"), permissions: permissions("propose_github_review"), brain: brain(),
+    brainRouter: { describe: () => ({ singleAttempt: true }), generate: async () => JSON.stringify(decision) } });
+  await assert.rejects(noRead.decide({ item: assignedTask(), context }), { code: "ROLE_DECISION_REVIEW_REUSE_UNAVAILABLE" });
 });

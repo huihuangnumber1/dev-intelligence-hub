@@ -1,3 +1,4 @@
+import { authorityLifecycleMemoryRecord } from "../domain/memory-authority-lifecycle.js";
 import { createHash } from "node:crypto";
 import {
   createWorkGraphSourceAuthority,
@@ -26,6 +27,7 @@ const REPOSITORY = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const GIT_OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
 const INVALID_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
 const GRAPH_BATCH_LIMIT = 100;
+const AUTHORITY_SNAPSHOT_ATTEMPTS = 2;
 const CONFIRMATION_PAGE_LIMIT = 100;
 const CONFIRMATION_MAXIMUM_ITEMS = 1_000;
 const AUTHORITY_VERIFICATION_MAXIMUM_BINDINGS = 100_000;
@@ -537,7 +539,7 @@ function normalizeMemoryAction(value, kind, message) {
     );
     const parents = strictProjectionList(commit.parents, 2, message);
     if (
-      parents.length !== 2 ||
+      ![1, 2].includes(parents.length) ||
       !SHA256.test(controlled.evidenceDigest) ||
       controlled.evidenceId !==
         `controlled-git-commit-${controlled.evidenceDigest}` ||
@@ -545,7 +547,7 @@ function normalizeMemoryAction(value, kind, message) {
       remote.repository !== inputBinding.gitTarget.headRepository ||
       remote.refName !== inputBinding.gitTarget.headRefName ||
       parents[0] !== inputBinding.gitTarget.headRefOid ||
-      parents[1] !== inputBinding.gitTarget.baseRefOid ||
+      (parents.length === 2 && parents[1] !== inputBinding.gitTarget.baseRefOid) ||
       !GIT_OID.test(commit.oid) ||
       !GIT_OID.test(commit.treeOid)
     ) {
@@ -1464,54 +1466,6 @@ function authorityProjectionEntry({
   };
 }
 
-function authorityLifecycleMemoryRecord(entry) {
-  const binding = entry.binding;
-  const authority = binding === null
-    ? {
-        applies: false,
-        current: false,
-        bindingDigest: null,
-        inputBinding: null,
-      }
-    : authorityContent(binding, false);
-  const content = {
-    memoryType: entry.sourceKind,
-    lifecycleOnly: true,
-    priorRecordId: entry.recordId,
-    reason: binding === null
-      ? "projection_state_migrated"
-      : "input_authority_superseded",
-    authority,
-  };
-  const sourceKey = `${entry.key}:authority-obsolete:${digestValue({
-    priorRecordId: entry.recordId,
-    authority,
-  })}`;
-  return {
-    schemaVersion: 1,
-    source: {
-      kind: entry.sourceKind,
-      id: `${sourceKey}:${digestValue({
-        sourceKind: entry.sourceKind,
-        sourceKey,
-        content,
-      })}`,
-    },
-    occurredAt: entry.occurredAt,
-    roleId: null,
-    repository: binding?.repository ?? null,
-    eventType: `${entry.sourceKind.replaceAll("-", "_")}.authority_obsolete`,
-    title: `${entry.sourceKind} 权威已失效`,
-    summary: binding === null
-      ? "旧投影状态已安全失效"
-      : `${binding.repository}#${binding.pullRequestNumber} · ${binding.headRefOid}`,
-    content: JSON.stringify(content),
-    evidence: [`supersedes:${entry.recordId}`],
-    tags: [entry.sourceKind, "authority_obsolete", "obsolete"],
-    sourceUrl: null,
-    subjectNumber: binding?.pullRequestNumber ?? null,
-  };
-}
 
 function normalizeGraphProjectionBatch(value) {
   const message = "task graph memory projection source batch is invalid";
@@ -1897,7 +1851,7 @@ export async function planAuthorityBoundProjectionCandidate(value) {
   for (const [key, entry] of entries) {
     if (observedKeys.has(key)) continue;
     if (entry.current !== true || entry.binding === null) {
-      if (entry.current === null) {
+      if (entry.current !== false) {
         records.push(authorityLifecycleMemoryRecord(entry));
         lifecycleInvalidations += 1;
       }
@@ -1957,6 +1911,7 @@ export class MemoryProjector {
   #appendGraphEvents;
   #appendProjectionRecords;
   #appendAuthorityProjection;
+  #appendCoherentAuthoritySnapshot = null;
   #appendWorkItems;
   #getAuthorityState;
   #getAuthorityProjectionState;
@@ -2061,6 +2016,10 @@ export class MemoryProjector {
         ["appendAuthorityProjection"],
         "memoryLifecycleProducer",
       ).appendAuthorityProjection;
+      if (this.#verifyInputAuthority !== null && typeof memoryLifecycleProducer?.appendCoherentAuthoritySnapshot === 'function') {
+        this.#appendCoherentAuthoritySnapshot = requirePort(memoryLifecycleProducer,
+          ['appendCoherentAuthoritySnapshot'], 'memoryLifecycleProducer').appendCoherentAuthoritySnapshot;
+      }
       this.#getAuthorityProjectionState = requirePort(
         memoryAuthorityReader,
         ["getAuthorityProjectionState"],
@@ -2183,7 +2142,11 @@ export class MemoryProjector {
       );
       added += Number(result?.added) || 0;
     }
-    const workResult = workSnapshotAlreadyProjected
+    const writtenHistory = new Set(this.#appendCoherentAuthoritySnapshot === null ? []
+      : historyRecords.map(record => normalizeMemoryRecord(record).recordId));
+    const completeHistoryRevisions = new Set([finalSnapshot.ledgerRevision]);
+    let refreshedHistoryObserved = 0;
+    const workResult = workSnapshotAlreadyProjected || this.#appendCoherentAuthoritySnapshot !== null
       ? { added: 0 }
       : await runProjectionPort(signal, () =>
           this.#appendWorkItems({
@@ -2195,19 +2158,50 @@ export class MemoryProjector {
           })
         );
     added += Number(workResult?.added) || 0;
-    const confirmationSnapshot = confirmationPreflight === null
-      ? null
-      : await readConfirmationMemorySnapshot(this.#readConfirmationPage, signal);
-    const authorityBound = await this.#projectAuthorityBoundRecords(
-      finalSnapshot,
-      confirmationSnapshot,
-      signal,
-    );
+    let authorityBound = null;
+    if (this.#verifyInputAuthority === null) {
+      authorityBound = await this.#projectAuthorityBoundRecords(finalSnapshot, null, signal);
+    } else {
+      for (let attempt = 1; attempt <= AUTHORITY_SNAPSHOT_ATTEMPTS; attempt++) {
+        const confirmationSnapshot = confirmationPreflight === null ? null
+          : await readConfirmationMemorySnapshot(this.#readConfirmationPage, signal);
+        // History/work projection may be long. Capture authority immediately
+        // before verification; a retry must rebuild bindings from a new read.
+        const authoritySnapshot = normalizeMemoryAuthoritySnapshot(
+          await runProjectionPort(signal, () => this.#readSnapshot({ limit: GRAPH_BATCH_LIMIT })),
+        );
+        try {
+          if (this.#appendCoherentAuthoritySnapshot !== null && !completeHistoryRevisions.has(authoritySnapshot.ledgerRevision)) {
+            const currentItems = new Map(authoritySnapshot.items.map(item => [item.itemId, item]));
+            const freshHistory = authoritySnapshot.timeline.map(entry => timelineRecord(entry, currentItems))
+              .filter(Boolean).filter(record => !writtenHistory.has(normalizeMemoryRecord(record).recordId));
+            // Complete this snapshot's ordinary history before verification.
+            // Advancing its full checkpoint must not hide newer timeline rows.
+            for (let index = 0; index < freshHistory.length; index += WRITE_BATCH) {
+              const batch = freshHistory.slice(index, index + WRITE_BATCH);
+              const result = await runProjectionPort(signal, () => this.#appendProjectionRecords({ records: batch }));
+              added += Number(result?.added) || 0;
+              for (const record of batch) writtenHistory.add(normalizeMemoryRecord(record).recordId);
+              refreshedHistoryObserved += batch.length;
+            }
+            completeHistoryRevisions.add(authoritySnapshot.ledgerRevision);
+          }
+          authorityBound = await this.#projectAuthorityBoundRecords(authoritySnapshot, confirmationSnapshot, signal);
+          break;
+        } catch (error) {
+          throwIfProjectionAborted(signal);
+          if (error?.code !== "WORK_LEDGER_MEMORY_AUTHORITY_SNAPSHOT_STALE") throw error;
+          if (attempt === AUTHORITY_SNAPSHOT_ATTEMPTS) authorityBound = {
+            status: "deferred", code: error.code, attempts: attempt, observed: 0, added: 0,
+          };
+        }
+      }
+    }
     throwIfProjectionAborted(signal);
-    added += authorityBound?.added ?? 0;
+    added += (authorityBound?.added ?? 0) + (authorityBound?.workItemsAdded ?? 0);
     return {
       observed:
-        historyRecords.length +
+        historyRecords.length + refreshedHistoryObserved +
         workRecords.length +
         graph.items.length +
         (authorityBound?.observed ?? 0),
@@ -2310,8 +2304,11 @@ export class MemoryProjector {
         };
     const requiresJournalAdoption = legacyState !== null &&
       (legacyState.revision > 0 || legacyState.entries.length > 0);
+    const workCurrent = this.#appendCoherentAuthoritySnapshot === null || memorySnapshotIsProjected(snapshot,
+      normalizeLocalMemoryAuthorityState(await runProjectionPort(signal, () => this.#getAuthorityState())));
     if (
       !requiresJournalAdoption &&
+      workCurrent &&
       stored.workLedgerRevision === snapshot.ledgerRevision &&
       stored.authorityStateDigest === snapshot.graph.authorityStateDigest &&
       stored.confirmationHighWatermark === confirmationSnapshot.highWatermark
@@ -2359,24 +2356,31 @@ export class MemoryProjector {
       strictBindings: false,
     });
     throwIfProjectionAborted(signal);
-    let added = 0;
-    if (plan.projectionState !== null) {
-      const expected = plan.records.map((record) =>
+    let added = 0, workItemsAdded = 0;
+    if (plan.projectionState !== null || !workCurrent) {
+      const coherentWork = this.#appendCoherentAuthoritySnapshot === null ? null : {
+        records: snapshot.items.map(item => workItemRecord(item, { items: snapshot.items })).filter(Boolean),
+        ledgerRevision: snapshot.ledgerRevision, authorityStateDigest: snapshot.graph.authorityStateDigest,
+        graphCursor: snapshot.graph.cursor, graphCheckpointDigest: snapshot.graph.checkpointDigest,
+      };
+      const expected = [...(coherentWork?.records ?? []), ...plan.records].map((record) =>
         normalizeMemoryRecord(record)
       );
-      added = normalizeGraphAppendResult(
-        await runProjectionPort(signal, () =>
-          this.#appendAuthorityProjection({
+      const written = await runProjectionPort(signal, () => coherentWork === null
+          ? this.#appendAuthorityProjection({
             records: plan.records,
             projectionState: plan.projectionState,
           })
-        ),
-        expected,
-      ).added;
+          : this.#appendCoherentAuthoritySnapshot({ workItems: coherentWork,
+            records: plan.records, projectionState: plan.projectionState ?? stored }));
+      const totalAdded = normalizeGraphAppendResult(written, expected).added;
+      workItemsAdded = coherentWork === null ? 0 : written.items.slice(0, coherentWork.records.length).filter(receipt => receipt.created).length;
+      added = totalAdded - workItemsAdded;
     }
     return {
       observed: plan.observed,
       added,
+      ...(this.#appendCoherentAuthoritySnapshot === null ? {} : { workItemsAdded }),
       confirmations: plan.confirmations,
       externalResults: plan.externalResults,
       decisions: plan.decisions,

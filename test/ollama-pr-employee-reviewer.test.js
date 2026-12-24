@@ -109,14 +109,6 @@ function context(overrides = {}) {
   };
 }
 
-function deferred() {
-  let resolve;
-  const promise = new Promise((settle) => {
-    resolve = settle;
-  });
-  return { promise, resolve };
-}
-
 function assertFitsContext(request, contextTokens) {
   const messageBytes = request.messages.reduce(
     (total, message) => total + Buffer.byteLength(message.content, "utf8"),
@@ -869,8 +861,8 @@ test("configuration cutover blocks an old PR employee request before fetch", asy
 
 test("an admitted PR analysis can finish while its correction retry stays fenced", async () => {
   const { gate, port } = readyAdmissionGate();
-  const firstResponse = deferred();
-  const invoked = deferred();
+  const firstResponse = Promise.withResolvers();
+  const invoked = Promise.withResolvers();
   let calls = 0;
   const reviewer = new OllamaPrEmployeeReviewer({
     actionAdmissionGate: port,
@@ -899,9 +891,9 @@ test("an admitted PR analysis can finish while its correction retry stays fenced
 });
 
 test("external shutdown aborts the active Ollama request with the original reason", async () => {
-  const invoked = deferred();
-  const abortObserved = deferred();
-  const releaseAbort = deferred();
+  const invoked = Promise.withResolvers();
+  const abortObserved = Promise.withResolvers();
+  const releaseAbort = Promise.withResolvers();
   const controller = new AbortController();
   const shutdown = Object.assign(new Error("lifecycle shutdown"), {
     code: "LIFECYCLE_SHUTDOWN_ABORTED",

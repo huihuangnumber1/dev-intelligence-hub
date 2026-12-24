@@ -43,9 +43,9 @@ test("PR lifecycle status names the current stage and next owner", () => {
     {
       ownership: "self",
       stage: "self_fix",
-      title: "自己的 PR · 修复闭环",
+      title: "自己的 PR · 处理评审意见",
       nextOwner: "开发工程师（自己）",
-      nextStep: "处理外部 Review 意见，测试并推送新 Head；随后重新进入 Review。",
+      nextStep: "处理评审意见。如需修改，验证后更新原分支，按新提交复测并复审。",
     },
   );
   assert.equal(

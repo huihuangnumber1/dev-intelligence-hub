@@ -22,19 +22,6 @@ function guardFactory() {
   return new TestGuard();
 }
 
-function textResponse(value) {
-  return {
-    ok: true,
-    status: 200,
-    body: new ReadableStream({
-      start(controller) {
-        controller.enqueue(new TextEncoder().encode(JSON.stringify(value)));
-        controller.close();
-      },
-    }),
-  };
-}
-
 function applicationConfiguration() {
   const config = structuredClone(committedConfiguration);
   config.workflowRouting.enabled = true;
@@ -117,7 +104,7 @@ function brainFetch(calls) {
           ],
           evidence: ["issue:17"],
         };
-    return textResponse({
+    return Response.json({
       message: {
         content: JSON.stringify({
           schemaVersion: 1,

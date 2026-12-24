@@ -1,6 +1,13 @@
 # MyDashboard 开发计划
 
-> 当前执行与验收的唯一权威计划是 `docs/plans/2026-08-02-001-feat-complete-command-center-plan.md` 中的 U1–U12。本文件保留早期阶段名称用于历史追踪；截至 2026-08-10，U1–U10 与 CLI 大脑的本地实现和自动验收已收口，U11 的 Apache-2.0 许可证切片已完成；U12 与产品自身的真实 PR 授权验收仍未完成。
+## 里程碑记录
+
+- **上一里程碑**（2026-11-26）固定在提交 `39aae85c7e3c6a9c0929589d1a8a611855a54915`，提交标题为 `fix: require complete ancestry for conflict preparation`。这是本轮改造前的源码基线，保留当时的已知缺口。
+- **下一里程碑**要让一个 Issue 从发现、根因或需求分析、开发、审查、修复持续推进到当前版本 QA 通过。进度与验收以[目标架构与验收场景](docs/plans/2026-12-14-issue-to-qa.md)为准。[上一版复核记录](docs/reviews/2026-12-14-issue-to-qa.md)用于评估迁移风险。
+
+## 原计划与验收历史
+
+> 以下内容保留前一阶段的设计和验收记录。按[原计划](docs/plans/2026-08-02-001-feat-complete-command-center-plan.md)，截至 2026-08-10，U1–U10 与 CLI 大脑的本地实现和自动验收已收口，U11 的 Apache-2.0 许可证切片已完成。U12 与产品自身的真实 PR 授权验收仍未完成。
 
 ## 目标
 

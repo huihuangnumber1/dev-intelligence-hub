@@ -16,13 +16,17 @@ function response(value, ok = true, status = 200) {
   return { ok, status, async json() { return structuredClone(value); } };
 }
 
-function deferred() {
-  let resolve;
-  const promise = new Promise((settle) => {
-    resolve = settle;
-  });
-  return { promise, resolve };
-}
+test("read-only work view uses only the projected ledger and offers no task submission", async () => {
+  const calls = [];
+  const view = createWorkView({ readOnly: true, fetchImpl: async url => {
+    calls.push(url);
+    return response({ items: [] });
+  } });
+  await view.load();
+  assert.equal(calls.includes("/api/work/graph"), false);
+  assert.match(view.render(), /日常任务/);
+  assert.doesNotMatch(view.render(), /data-manual-historical-work|work-audit-graph|work-safeguards/);
+});
 
 const OWNER_RETRY_DIGEST = "a".repeat(64);
 
@@ -246,9 +250,10 @@ test("work view escapes records and clearly displays safety posture", () => {
     }],
   }, { now: Date.parse("2026-08-02T04:00:00.000Z") });
 
-  assert.match(html, /PR 新循环：暂停 \/ 旧员工独占/);
-  assert.match(html, /GitHub 外部写：关闭/);
-  assert.match(html, /最近 14 天自动任务/);
+  assert.match(html, /PR 评审已暂停/);
+  assert.match(html, /我的 PR 自动修复已关闭/);
+  assert.match(html, /GitHub 写入已关闭/);
+  assert.match(html, /已选 Issue.*近 14 天的更新/);
   assert.match(html, /1907 条历史审计记录/);
   assert.match(html, /<details[^>]*class="work-audit-graph"/);
   assert.match(html, /<h2>日常任务<\/h2>/);
@@ -260,12 +265,12 @@ test("work view escapes records and clearly displays safety posture", () => {
   assert.doesNotMatch(html, /<script>alert/);
   assert.match(html, /本地代码任务/);
   assert.match(html, /最近动作 complete · 成功/);
-  assert.match(html, /终态：已完成/);
+  assert.match(html, /终态：本轮执行结束/);
   assert.doesNotMatch(html, /PRIVATE EXECUTOR RESULT/);
   assert.equal(escapeWorkHtml('"<&'), "&quot;&lt;&amp;");
 });
 
-test("PR engineer rows explain the current review stage and next owner", () => {
+test("delivery alone does not imply a manual review confirmation or a fixed stage", () => {
   const html = renderWorkView(workProjectionState([{
     assignmentId: "assignment-review",
     status: "waiting_external",
@@ -279,10 +284,71 @@ test("PR engineer rows explain the current review stage and next owner", () => {
     updatedAt: "2026-08-27T02:10:02.000Z",
   }]));
 
-  assert.match(html, /第 4\/5 步/);
-  assert.match(html, /Review 建议已生成，等待你确认发布/);
-  assert.match(html, /下一责任人：你/);
-  assert.match(html, /台账原因：intent_delivered/);
+  assert.match(html, /等待处理结果/);
+  assert.match(html, /需要你处理的事项会列在确认中心/);
+  assert.doesNotMatch(html, /等待你确认发布|第 4\/5 步|下一责任人：你/);
+});
+
+test("progress rows explain the next step without promoting an action to acceptance", () => {
+  for (const [reason, label, next] of [
+    ["review_progress", "审查进度已保存", "继续审查当前版本"],
+    ["issue_code_target_recovered", "已找到代码仓库", "等待检查代码"],
+    ["issue_verification_failed", "自测未通过", "排查原因"],
+    ["proposal_evidence_ready", "已收到执行结果", "原任务将根据结果继续处理"],
+  ]) {
+    const row = { status: "queued", statusReason: reason };
+    const html = renderWorkView(workProjectionState([row]));
+    assert.ok(html.includes(label));
+    assert.ok(html.includes(next));
+    assert.doesNotMatch(html, /QA 已通过|Review 已发布|等待你确认发布/);
+    const paused = renderWorkView(workProjectionState([{ ...row, status: "paused" }]));
+    assert.match(paused, /已暂停/);
+    assert.ok(!paused.includes(next));
+  }
+});
+
+test("an unsupported conflict explains which changes trigger a fresh check", () => {
+  const html = renderWorkView(workProjectionState([{ status: "blocked", statusReason: "unsupported_git_conflict" }]));
+  assert.match(html, /暂未支持这类 Git 冲突/);
+  assert.match(html, /系统升级后会复查/);
+  assert.match(html, /PR 或目标分支有新提交后会重新检查/);
+  assert.doesNotMatch(html, /unsupported_git_conflict|重新排队一次/);
+});
+
+test("repair configuration blocks show the missing setting without exposing internal reasons", () => {
+  for (const [statusReason, label] of [
+    ["repair_repository_untracked", "仓库未授权自动修复"],
+    ["repair_workspace_missing", "缺少修复工作区"],
+    ["repair_mirror_missing", "缺少 Git 镜像"],
+  ]) {
+    const html = renderWorkView(workProjectionState([{ status: "blocked", statusReason }]));
+    assert.ok(html.includes(label));
+    assert.ok(!html.includes(statusReason));
+  }
+});
+
+test("a missing code target shows what will resume the original inspection", () => {
+  const html = renderWorkView(workProjectionState([{ status: "blocked", statusReason: "issue-code-target-missing" }]));
+  assert.match(html, /未找到代码仓库/);
+  assert.match(html, /指定代码仓库后，首次检查会自动继续/);
+  assert.doesNotMatch(html, /重新排队一次/);
+});
+
+test("an Issue inspection is distinct from external review and a request for confirmation", () => {
+  const html = renderWorkView(workProjectionState([{ status: "waiting_external", statusReason: "issue_dispatch_inspect" }]));
+  assert.match(html, /已派发代码检查/);
+  assert.doesNotMatch(html, /等待外审|确认中心|QA 已通过/);
+});
+
+test("the owner can find the exact publication ID without granting access by opening the ledger", () => {
+  const itemId = "work-item-" + "a".repeat(64);
+  const row = { itemId, status: "waiting_external", statusReason: "issue_publication_approval" };
+  for (const readOnly of [true, false]) {
+    const html = renderWorkView(workProjectionState([row]), { readOnly });
+    assert.ok(html.includes(`<code>${itemId}</code>`));
+    assert.match(html, /等你确认发布/);
+    assert.ok(!renderWorkView(workProjectionState([{ ...row, statusReason: "issue_publish" }]), { readOnly }).includes(itemId));
+  }
 });
 
 test("owner retry renders only for the exact fail-closed public projection", () => {
@@ -724,7 +790,7 @@ test("owner retry counts ineligible and malformed readable duplicate IDs", async
 });
 
 test("owner retry permits one pending request and disables every eligible control", async () => {
-  const pendingResponse = deferred();
+  const pendingResponse = Promise.withResolvers();
   const items = [
     eligibleOwnerRetryItem({ itemId: "owner-retry-a" }),
     eligibleOwnerRetryItem({ itemId: "owner-retry-b" }),
@@ -823,7 +889,7 @@ test("owner retry reloads and notices on success or conflict, and escapes row er
 });
 
 test("a late owner retry response cannot overwrite a newer Work load", async () => {
-  const pendingResponse = deferred();
+  const pendingResponse = Promise.withResolvers();
   let currentItems = [eligibleOwnerRetryItem()];
   const calls = [];
   const notices = [];
@@ -873,6 +939,17 @@ test("a late owner retry response cannot overwrite a newer Work load", async () 
   );
 });
 
+test("an ended job with no changes is still an unfinished Issue during retry", () => {
+  const html = renderWorkView({
+    loaded: true, error: "", summary: { itemCounts: {}, safeguards: {} }, timeline: [],
+    items: [{ itemId: "issue-42", status: "retry_wait", statusReason: "system_maintenance_auto_retry",
+      issueDelivery: { stage: "repair", feedback: "没有代码变更 · private report" } }],
+  });
+  assert.match(html, /等待系统重试/);
+  assert.match(html, /上一轮未生成代码变更/);
+  assert.doesNotMatch(html, /QA 已通过|private report/);
+});
+
 test("code jobs render every safe lifecycle state from browser projections", () => {
   const statuses = [
     ["queued", "已授权，等待执行"],
@@ -883,7 +960,7 @@ test("code jobs render every safe lifecycle state from browser projections", () 
     ["paused", "已暂停"],
     ["cancelling", "正在安全取消"],
     ["cancelled", "已取消"],
-    ["completed", "已完成"],
+    ["completed", "本轮执行结束"],
     ["failed", "执行失败"],
     ["fenced", "安全隔离，等待核验"],
   ];
@@ -1625,7 +1702,7 @@ test("a stale package read also invalidates the shared detail", async () => {
 test("a stale mutation response from an old job cannot close a newly opened detail", async (t) => {
   for (const operation of ["control", "cancel", "apply"]) {
     await t.test(operation, async () => {
-      const pendingResponse = deferred();
+      const pendingResponse = Promise.withResolvers();
       const details = [];
       let closed = 0;
       let notice = "";

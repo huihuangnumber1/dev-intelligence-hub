@@ -2,14 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ActionAdmissionGate } from "../src/lib/action-admission-gate.js";
 
-function deferred() {
-  let resolve;
-  const promise = new Promise((settle) => {
-    resolve = settle;
-  });
-  return { promise, resolve };
-}
-
 function readyGate() {
   const gate = new ActionAdmissionGate();
   gate.bindEffective({
@@ -22,8 +14,8 @@ function readyGate() {
 test("action admission and configuration activation have one total order", async (t) => {
   await t.test("an admitted action finishes its cutover before activation", async () => {
     const gate = readyGate();
-    const actionEntered = deferred();
-    const releaseAction = deferred();
+    const actionEntered = Promise.withResolvers();
+    const releaseAction = Promise.withResolvers();
     const events = [];
     const action = gate.run(async () => {
       events.push("action-enter");
@@ -50,8 +42,8 @@ test("action admission and configuration activation have one total order", async
 
   await t.test("activation completes before a later action verifies authority", async () => {
     const gate = readyGate();
-    const activationEntered = deferred();
-    const releaseActivation = deferred();
+    const activationEntered = Promise.withResolvers();
+    const releaseActivation = Promise.withResolvers();
     const events = [];
     const activation = gate.cutover(async ({ abort }) => {
       events.push("configuration-enter");
@@ -116,8 +108,8 @@ test("a committed configuration cutover fences every later action until restart"
     version: 1,
     configurationDigest: "1".repeat(64),
   });
-  const cutoverEntered = deferred();
-  const releaseCutover = deferred();
+  const cutoverEntered = Promise.withResolvers();
+  const releaseCutover = Promise.withResolvers();
   let laterActionCalls = 0;
 
   const cutover = gate.cutover(async ({ commit }) => {

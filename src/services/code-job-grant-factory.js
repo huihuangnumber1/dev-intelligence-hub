@@ -1,5 +1,7 @@
+import { types as utilTypes } from "node:util";
+import { codeRepositoryScope, normalizeIssueCodeTarget, sameIssueCodeTarget } from "../domain/issue-code-target.js";
 import {
-  CODE_JOB_ACTIONS_BY_OPERATION,
+  codeJobActions,
   CODE_JOB_LEGACY_BRAIN_BINDING_SCHEMA,
   CODE_JOB_TASK_BRAIN_BINDING_SCHEMA,
   createCodeJobGrant,
@@ -8,6 +10,7 @@ import {
 import { digestValue } from "../domain/code-executor-contract.js";
 import {
   codeExecutionSourceWritablePaths,
+  isHeadRepairExecutionSource,
   normalizeCodeExecutionSource,
   sameCodeExecutionSource,
 } from "../domain/code-execution-source.js";
@@ -42,9 +45,52 @@ const EXECUTOR_CAPABILITIES = new Set([
   "conflict_preparation_snapshot",
 ]);
 const PREPARED_CODE_JOB_GRANTS = new WeakSet();
+const INPUT_STORAGE_UNAVAILABLE = new Set([
+  "EACCES", "EPERM", "EBUSY", "EIO", "ENOSPC", "EMFILE", "ENFILE",
+]);
 
 function invalid(message = "代码任务授权配置无效") {
   return workProposalError("INVALID_CODE_JOB_AUTHORITY", message);
+}
+
+function verifierErrorCodes(error) {
+  try {
+    const codes = [], seen = new Set();
+    for (let current = error; current !== undefined;) {
+      if (!current || utilTypes.isProxy(current) || !(current instanceof Error) || seen.has(current) || codes.length >= 16) return null;
+      seen.add(current);
+      const code = Object.getOwnPropertyDescriptor(current, "code");
+      const cause = Object.getOwnPropertyDescriptor(current, "cause");
+      if ((code && !("value" in code)) || (cause && !("value" in cause)) ||
+          (!code && "code" in current) || (!cause && "cause" in current)) return null;
+      codes.push(code?.value ?? null);
+      current = cause?.value;
+    }
+    return codes;
+  } catch {
+    return null;
+  }
+}
+
+function verifierFailure(error, kind, message) {
+  const codes = verifierErrorCodes(error);
+  if (codes === null || codes.includes("PROCESS_STOP_FAILED")) return invalid(message);
+  let unavailable = false;
+  if (kind === "input") {
+    // These are errors from the configured trusted input port, never evidence
+    // that the current Head or assignment was revoked.
+    unavailable = codes[0] === "OWNER_REVIEW_ASSIGNMENT_UNAVAILABLE" ||
+      (codes.length === 1 && (codes[0] === "WORK_LEDGER_NOT_READY" || INPUT_STORAGE_UNAVAILABLE.has(codes[0])));
+  } else {
+    // The broad preflight wrapper also contains security failures. Accept only
+    // the exact managed-process path whose timeout/abort confirms a safe stop.
+    unavailable = (codes[0] === "CONTROLLED_GIT_TIMEOUT" && codes.slice(1).every(code => code === null)) ||
+      (codes.length === 3 && codes[0] === "CONTROLLED_GIT_PREFLIGHT_FAILED" && codes[1] === "GIT_MIRROR_PREFLIGHT_FAILED" &&
+        ["PROCESS_TIMEOUT", "PROCESS_ABORTED"].includes(codes[2]));
+  }
+  return unavailable
+    ? workProposalError("CODE_JOB_AUTHORITY_VERIFICATION_UNAVAILABLE", "代码任务授权暂时无法核验，请稍后重试", 503, { cause: error })
+    : invalid(message);
 }
 
 function taskBrainNotConfigured(roleId) {
@@ -296,13 +342,12 @@ export function codeJobBrainDigest({
   taskBrain: rawBrain,
   brainProviders,
 } = {}) {
-  return configuredBrainDigest({
+  return codeJobBrainBindingDigests({
     roleId: roleIdValue,
-    rawBrain,
+    brain: rawBrain,
     brainProviders,
-    binding: "taskBrain",
-    schemaVersion: 2,
-  });
+    brainBindingSchema: CODE_JOB_TASK_BRAIN_BINDING_SCHEMA,
+  })[0];
 }
 
 export function legacyCodeJobBrainDigest({
@@ -310,22 +355,25 @@ export function legacyCodeJobBrainDigest({
   brain: rawBrain,
   brainProviders,
 } = {}) {
-  return configuredBrainDigest({
+  return codeJobBrainBindingDigests({
     roleId: roleIdValue,
-    rawBrain,
+    brain: rawBrain,
     brainProviders,
-    binding: "brain",
-    schemaVersion: 1,
-  });
+    brainBindingSchema: CODE_JOB_LEGACY_BRAIN_BINDING_SCHEMA,
+  })[0];
 }
 
-function configuredBrainDigest({
+export function codeJobBrainBindingDigests({
   roleId: roleIdValue,
-  rawBrain,
+  brain: rawBrain,
   brainProviders,
-  binding,
-  schemaVersion,
+  brainBindingSchema,
 }) {
+  if (![CODE_JOB_LEGACY_BRAIN_BINDING_SCHEMA, CODE_JOB_TASK_BRAIN_BINDING_SCHEMA].includes(brainBindingSchema)) {
+    throw invalid("代码任务大脑绑定版本无效");
+  }
+  const schemaVersion = brainBindingSchema;
+  const binding = schemaVersion === CODE_JOB_TASK_BRAIN_BINDING_SCHEMA ? "taskBrain" : "brain";
   const roleId = safeRoleId(roleIdValue, "roleId");
   const providers = plainRecord(brainProviders, "brainProviders");
   let brain;
@@ -341,7 +389,15 @@ function configuredBrainDigest({
     providers[brain.provider],
     `brainProviders.${brain.provider}`,
   );
-  return digestValue({ schemaVersion, roleId, [binding]: brain, provider });
+  const digests = [digestValue({ schemaVersion, roleId, [binding]: brain, provider })];
+  // Adding a default-denied data class must not revoke grants serialized before
+  // that class existed. Keep the current digest for new grants and accept only
+  // the equivalent missing-false encoding; explicit permission changes stay bound.
+  if (brain.remoteData.dingtalk === false) {
+    const { dingtalk, ...remoteData } = brain.remoteData;
+    digests.push(digestValue({ schemaVersion, roleId, [binding]: { ...brain, remoteData }, provider }));
+  }
+  return Object.freeze(digests);
 }
 
 function normalizeBrainDigests({
@@ -365,17 +421,8 @@ function normalizeBrainDigests({
     }
     result.set(
       roleId,
-      legacy
-        ? legacyCodeJobBrainDigest({
-            roleId,
-            brain: brainByRole[roleId],
-            brainProviders: providers,
-          })
-        : codeJobBrainDigest({
-            roleId,
-            taskBrain: brainByRole[roleId],
-            brainProviders: providers,
-          }),
+      codeJobBrainBindingDigests({ roleId, brain: brainByRole[roleId], brainProviders: providers,
+        brainBindingSchema: legacy ? CODE_JOB_LEGACY_BRAIN_BINDING_SCHEMA : CODE_JOB_TASK_BRAIN_BINDING_SCHEMA }),
     );
   }
   return result;
@@ -420,6 +467,7 @@ function normalizeStoredProposal(value) {
       "repository",
       "workspaceId",
       "inputBinding",
+      ...(Object.hasOwn(proposal.binding, "issueCodeTarget") ? ["issueCodeTarget"] : []),
       ...(Object.hasOwn(proposal.binding, "executionSource")
         ? ["executionSource"]
         : []),
@@ -450,6 +498,12 @@ function normalizeStoredProposal(value) {
     "proposal.payload",
   );
   assertExecutionInputKind(proposal.binding);
+  if (proposal.binding.issueCodeTarget !== undefined) {
+    const target = normalizeIssueCodeTarget(proposal.binding.issueCodeTarget);
+    if (proposal.binding.inputBinding !== null || target.taskId !== proposal.requestedBy.workItemId || target.roleId !== proposal.requestedBy.roleId ||
+        target.eventId !== proposal.source.eventId || target.issue.repository !== proposal.binding.repository ||
+        target.issue.number !== proposal.binding.subject.number || target.workspaceId !== proposal.binding.workspaceId) throw invalid("Issue code target 与提案不匹配");
+  }
   if (!Object.hasOwn(proposal.binding, "executionSource")) return proposal;
   if (proposal.payload.operation !== "modify") {
     throw invalid("Conflict preparation 只能授权 modify 代码任务");
@@ -496,10 +550,17 @@ function publicRoleOperations(operationsByRole) {
 
 function writablePathsForGrant(operation, executionSource, workspace) {
   if (executionSource === null) {
-    return operation === "modify" ? workspace.writablePaths : [];
+    return operation === "modify"
+      ? [...workspace.writablePaths].sort((left, right) => left.localeCompare(right, "en"))
+      : [];
   }
   if (operation !== "modify") {
     throw invalid("Conflict preparation 只能授权 modify 代码任务");
+  }
+  if (isHeadRepairExecutionSource(executionSource) &&
+      digestValue(codeExecutionSourceWritablePaths(executionSource)) !==
+      digestValue([...workspace.writablePaths].sort((left, right) => left.localeCompare(right, "en")))) {
+    throw invalid("Review repair 写范围必须与当前工作区配置一致");
   }
   const configuredPolicy = new CodeExecutionPolicy({
     writablePaths: workspace.writablePaths,
@@ -525,6 +586,7 @@ export class CodeJobGrantFactory {
   #publicOperations;
   #scopeAuthorityDigest;
   #verifyInputAuthority;
+  #verifyIssueTarget;
   #verifyConflictPreparation;
   #creationEnabled;
   #brainBindingSchema;
@@ -587,6 +649,7 @@ export class CodeJobGrantFactory {
     this.#verifyInputAuthority = inputAuthorityVerifier?.verify.bind(
       inputAuthorityVerifier,
     ) ?? null;
+    this.#verifyIssueTarget = inputAuthorityVerifier?.verifyIssueCodeTarget?.bind(inputAuthorityVerifier) ?? null;
     if (
       conflictPreparationVerifier !== undefined &&
       (!conflictPreparationVerifier ||
@@ -617,13 +680,13 @@ export class CodeJobGrantFactory {
       : null;
     const workspace = this.#currentAuthority({
       policyVersion: proposal.policyVersion,
-      repository: proposal.binding.repository,
+      ...codeRepositoryScope(proposal.binding),
       workspaceId: proposal.binding.workspaceId,
       roleId,
       operation,
       executionSource,
     });
-    const brainDigest = this.#brainDigests.get(roleId);
+    const brainDigest = this.#brainDigests.get(roleId)?.[0];
     if (brainDigest === undefined) throw taskBrainNotConfigured(roleId);
     const locallyAdmittedSource = this.#verifyExecutionSource(
       executionSource,
@@ -649,6 +712,7 @@ export class CodeJobGrantFactory {
         repository: proposal.binding.repository,
         workspaceId: proposal.binding.workspaceId,
         inputBinding: proposal.binding.inputBinding,
+        ...(proposal.binding.issueCodeTarget === undefined ? {} : { issueCodeTarget: proposal.binding.issueCodeTarget }),
         ...(verifiedSource === null
           ? {}
           : { executionSource: verifiedSource }),
@@ -659,7 +723,7 @@ export class CodeJobGrantFactory {
         evidence: proposal.payload.evidence,
         summary: proposal.payload.summary,
         reason: proposal.payload.reason,
-        allowedActions: CODE_JOB_ACTIONS_BY_OPERATION[operation],
+        allowedActions: codeJobActions(operation, verifiedSource),
         writablePaths,
         requiredProfiles: workspace.requiredProfiles,
         brainDigest,
@@ -682,7 +746,8 @@ export class CodeJobGrantFactory {
     const inputAuthorization = this.#verifyInputBinding(
       proposal.binding.inputBinding,
       workspace,
-      { requireGitHeadSnapshot: executionSource === null },
+      { operation, requireGitHeadSnapshot: executionSource?.kind !== "conflict_preparation" },
+      proposal.binding.issueCodeTarget,
     );
     return inputAuthorization instanceof Promise
       ? inputAuthorization.then(authorizeSource)
@@ -707,13 +772,15 @@ export class CodeJobGrantFactory {
     }
     assertExecutionInputKind(grant);
     const roleId = grant.requestedBy.roleId;
-    const brainDigest = this.#brainDigests.get(roleId);
-    if (brainDigest === undefined) {
+    const brainDigests = this.#brainDigests.get(roleId);
+    if (brainDigests === undefined) {
       throw invalid("代码任务授权对应的任务大脑已移除");
     }
+    if (!brainDigests.includes(grant.brainDigest)) throw invalid("代码任务授权已不符合当前执行配置");
+    const brainDigest = grant.brainDigest;
     const workspace = this.#currentAuthority({
       policyVersion: grant.policyVersion,
-      repository: grant.repository,
+      ...codeRepositoryScope(grant),
       workspaceId: grant.workspaceId,
       roleId,
       operation: grant.operation,
@@ -730,7 +797,7 @@ export class CodeJobGrantFactory {
     );
     const expected = {
       workspaceAuthorityDigest: workspace.authorityDigest,
-      allowedActions: CODE_JOB_ACTIONS_BY_OPERATION[grant.operation],
+      allowedActions: codeJobActions(grant.operation, locallyAdmittedSource, { allowKeep: grant.allowedActions.includes("keep_file") }),
       writablePaths: writablePathsForGrant(
         grant.operation,
         locallyAdmittedSource,
@@ -758,7 +825,8 @@ export class CodeJobGrantFactory {
     const inputAuthorization = this.#verifyInputBinding(
       grant.inputBinding,
       workspace,
-      { requireGitHeadSnapshot: executionSource === null },
+      { operation: grant.operation, requireGitHeadSnapshot: executionSource?.kind !== "conflict_preparation" },
+      grant.issueCodeTarget,
     );
     return inputAuthorization instanceof Promise
       ? inputAuthorization.then(verifySource)
@@ -768,8 +836,27 @@ export class CodeJobGrantFactory {
   #verifyInputBinding(
     inputBinding,
     workspace,
-    { requireGitHeadSnapshot = true } = {},
+    { operation, requireGitHeadSnapshot = true } = {},
+    issueCodeTarget,
   ) {
+    if (issueCodeTarget !== undefined) {
+      if (inputBinding !== null || !workspace.capabilities.includes("git_head_snapshot") || this.#verifyIssueTarget === null) {
+        throw invalid("Issue code target 缺少快照能力或当前授权校验器");
+      }
+      const rejected = error => {
+        throw error?.code === "ISSUE_CODE_TARGET_FACTS_UNAVAILABLE"
+          ? workProposalError("CODE_JOB_AUTHORITY_VERIFICATION_UNAVAILABLE", "Issue 代码目标事实暂时无法核验", 503, { cause: error })
+          : verifierFailure(error, "input", "Issue 代码目标授权已变化");
+      };
+      let verify;
+      try { verify = this.#verifyIssueTarget(structuredClone(issueCodeTarget), operation); }
+      catch (error) { return rejected(error); }
+      const checked = value => {
+        if (!sameIssueCodeTarget(value, issueCodeTarget)) throw invalid("Issue code target 校验结果不一致");
+        return null;
+      };
+      return verify instanceof Promise ? verify.then(checked, rejected) : checked(verify);
+    }
     if (inputBinding === null) return null;
     if (inputBinding.schemaVersion !== 2) {
       throw invalid("旧版 PR 输入绑定只能恢复查看，不能创建或授权新的代码执行");
@@ -795,12 +882,12 @@ export class CodeJobGrantFactory {
     let verified;
     try {
       verified = this.#verifyInputAuthority(structuredClone(inputBinding));
-    } catch {
-      throw invalid("PR 代码任务绑定的 Head 已失效");
+    } catch (error) {
+      throw verifierFailure(error, "input", "PR 代码任务绑定的 Head 已失效");
     }
     return verified instanceof Promise
-      ? verified.then(assertVerified, () => {
-          throw invalid("PR 代码任务绑定的 Head 已失效");
+      ? verified.then(assertVerified, (error) => {
+          throw verifierFailure(error, "input", "PR 代码任务绑定的 Head 已失效");
         })
       : assertVerified(verified);
   }
@@ -827,6 +914,12 @@ export class CodeJobGrantFactory {
     ) {
       throw invalid("Conflict preparation 与当前 PR Head 不匹配");
     }
+    if (isHeadRepairExecutionSource(normalized)) {
+      if (!workspace.capabilities.includes("git_head_snapshot")) {
+        throw invalid("Review repair 工作区缺少固定 Head 快照能力");
+      }
+      return normalized;
+    }
     if (!workspace.capabilities.includes("conflict_preparation_snapshot")) {
       throw invalid("代码工作区不具备 sealed conflict 快照能力");
     }
@@ -839,8 +932,8 @@ export class CodeJobGrantFactory {
       verification = this.#verifyConflictPreparation(
         structuredClone(normalized.preparationBinding),
       );
-    } catch {
-      throw invalid("Conflict preparation 已失效");
+    } catch (error) {
+      throw verifierFailure(error, "source", "Conflict preparation 已失效");
     }
     const assertVerified = (verified) => {
       if (
@@ -854,8 +947,8 @@ export class CodeJobGrantFactory {
       return normalized;
     };
     return verification instanceof Promise
-      ? verification.then(assertVerified, () => {
-          throw invalid("Conflict preparation 已失效");
+      ? verification.then(assertVerified, (error) => {
+          throw verifierFailure(error, "source", "Conflict preparation 已失效");
         })
       : assertVerified(verification);
   }
@@ -863,6 +956,7 @@ export class CodeJobGrantFactory {
   #currentAuthority({
     policyVersion,
     repository,
+    issueSource,
     workspaceId,
     roleId,
     operation,
@@ -889,6 +983,7 @@ export class CodeJobGrantFactory {
           executorAuthorityDigest: workspace.authorityDigest,
           policyVersion,
           repository,
+          ...(issueSource ? { issueSource } : {}),
           workspaceId,
           roleId,
           operation,

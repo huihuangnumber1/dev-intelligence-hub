@@ -54,21 +54,13 @@ function hasCode(code) {
   return (error) => error instanceof ChangePackageStoreError && error.code === code;
 }
 
-function deferred() {
-  let resolve;
-  const promise = new Promise((settle) => {
-    resolve = settle;
-  });
-  return { promise, resolve };
-}
-
 function controllableGuardFactory() {
   let held = false;
   let pause = null;
   return {
     pauseNext() {
-      const entered = deferred();
-      const release = deferred();
+      const entered = Promise.withResolvers();
+      const release = Promise.withResolvers();
       pause = { entered, release };
       return { entered: entered.promise, release: release.resolve };
     },

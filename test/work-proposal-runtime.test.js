@@ -17,14 +17,6 @@ class MemoryStore {
   }
 }
 
-function deferred() {
-  let resolve;
-  const promise = new Promise((settle) => {
-    resolve = settle;
-  });
-  return { promise, resolve };
-}
-
 function configurationBinding(version) {
   return {
     version,
@@ -61,8 +53,8 @@ async function settlesBefore(promise, durationMs = 250) {
 class BlockingStore extends MemoryStore {
   constructor() {
     super();
-    this.started = deferred();
-    this.release = deferred();
+    this.started = Promise.withResolvers();
+    this.release = Promise.withResolvers();
     this.writeCount = 0;
   }
 
@@ -79,8 +71,8 @@ class BlockingStore extends MemoryStore {
 class SelectiveBlockingStore extends MemoryStore {
   constructor() {
     super();
-    this.started = deferred();
-    this.release = deferred();
+    this.started = Promise.withResolvers();
+    this.release = Promise.withResolvers();
     this.blocking = false;
   }
 
@@ -185,6 +177,7 @@ test("runtime owns one guard and exposes only least-authority frozen ports", asy
     "getResult",
     "getResultForProposal",
     "listEvidenceCandidates",
+    "listReviewPublicationSources",
   ]);
   assert.equal(Object.isFrozen(runtime), true);
   assert.equal(Object.isFrozen(runtime.producer), true);

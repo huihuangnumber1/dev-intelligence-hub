@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import { digestValue } from "./code-executor-contract.js";
 import { normalizeWorkspacePath } from "./code-execution-policy.js";
+import { executionIdentityFields, executionIdentityKeys, isExecutionIdentityProof } from "./test-runtime-identity.js";
 
 const SHA256 = /^[a-f0-9]{64}$/;
 const SAFE_ID = /^[a-z0-9](?:[a-z0-9._-]{0,126}[a-z0-9])?$/i;
@@ -211,10 +212,13 @@ function normalizePassedProfiles(value, workspaceRevision, limits) {
       "workspaceRevision",
       "actionId",
       "attemptNumber",
-      "imageId",
+      ...executionIdentityKeys(profile),
       "artifacts",
     ]);
     exactObject(profile.artifacts, ["output", "stdout", "stderr"]);
+    if (!isExecutionIdentityProof(profile, IMAGE_ID) || (profile.runtimeIdentity && profile.runtimeIdentity.actionId !== profile.actionId)) {
+      throw invalid("passedProfiles 执行身份无效");
+    }
     const result = {
       id: boundedText(profile.id, "passedProfiles.id", 128, SAFE_ID),
       configDigest: sha256Text(profile.configDigest, "passedProfiles.configDigest"),
@@ -228,7 +232,7 @@ function normalizePassedProfiles(value, workspaceRevision, limits) {
         "passedProfiles.attemptNumber",
         1,
       ),
-      imageId: boundedText(profile.imageId, "passedProfiles.imageId", 256, IMAGE_ID),
+      ...executionIdentityFields(profile),
       artifacts: {
         output: normalizeArtifact(profile.artifacts.output, "artifacts.output", limits),
         stdout: normalizeArtifact(profile.artifacts.stdout, "artifacts.stdout", limits),
@@ -259,8 +263,21 @@ function normalizeBlobReference(value, limits) {
   };
 }
 
+function normalizeRetentions(value, limits) {
+  if (!Object.hasOwn(value, "kept")) return [];
+  const entries = denseArray(value.kept, limits.maxFiles);
+  if (!entries.length) throw invalid("保留决策不能为空");
+  return entries.map((entry) => {
+    exactObject(entry, ["path", "beforeSha256"]);
+    return {
+      path: normalizeChangePackagePath(entry.path),
+      beforeSha256: sha256Text(entry.beforeSha256, "kept.beforeSha256"),
+    };
+  });
+}
+
 function normalizeStoredChanges(value, limits) {
-  exactObject(value, ["created", "modified", "deleted"]);
+  exactObject(value, ["created", "modified", "deleted", ...(Object.hasOwn(value ?? {}, "kept") ? ["kept"] : [])]);
   const created = denseArray(value.created, limits.maxFiles).map((entry) => {
     exactObject(entry, ["path", "blob"]);
     return {
@@ -283,16 +300,17 @@ function normalizeStoredChanges(value, limits) {
       beforeSha256: sha256Text(entry.beforeSha256, "deleted.beforeSha256"),
     };
   });
-  return normalizeChangeLists({ created, modified, deleted }, limits);
+  return normalizeChangeLists({ created, modified, deleted, kept: normalizeRetentions(value, limits) }, limits);
 }
 
 function normalizeChangeLists(changes, limits) {
-  const totalFiles = changes.created.length + changes.modified.length + changes.deleted.length;
+  const totalFiles = changes.created.length + changes.modified.length + changes.deleted.length + changes.kept.length;
   if (totalFiles > limits.maxFiles) throw limitExceeded("change package 文件数超过限制");
   const paths = [
     ...changes.created.map(({ path }) => path),
     ...changes.modified.map(({ path }) => path),
     ...changes.deleted.map(({ path }) => path),
+    ...changes.kept.map(({ path }) => path),
   ];
   const collisionKeys = paths.map((relativePath) => relativePath.toLowerCase());
   if (new Set(collisionKeys).size !== paths.length) {
@@ -303,6 +321,7 @@ function normalizeChangeLists(changes, limits) {
     created: [...changes.created].sort(byPath),
     modified: [...changes.modified].sort(byPath),
     deleted: [...changes.deleted].sort(byPath),
+    ...(changes.kept.length ? { kept: [...changes.kept].sort(byPath) } : {}),
   };
 }
 
@@ -360,7 +379,7 @@ function createDraftChanges(value, limits) {
     };
   });
   return {
-    changes: normalizeChangeLists({ created, modified, deleted }, limits),
+    changes: normalizeChangeLists({ created, modified, deleted, kept: normalizeRetentions(value, limits) }, limits),
     blobs: [...blobs.entries()]
       .sort(([left], [right]) => compareText(left, right))
       .map(([sha256, content]) => ({ sha256, bytes: content.length, content: Buffer.from(content) })),
@@ -369,7 +388,7 @@ function createDraftChanges(value, limits) {
 
 function manifestContent({ job, proposal, grant, workspace, passedProfiles, changes }) {
   return {
-    schemaVersion: 1,
+    schemaVersion: passedProfiles.some((profile) => profile.runtimeIdentity) ? 2 : 1,
     job,
     proposal,
     grant,
@@ -394,6 +413,10 @@ function deepFreeze(value) {
   return Object.freeze(value);
 }
 
+export function hasChangePackageChanges(manifest) {
+  return manifest.changes.created.length > 0 || manifest.changes.modified.length > 0 || manifest.changes.deleted.length > 0;
+}
+
 export function createChangePackage(value, { limits: limitsValue = {} } = {}) {
   const limits = normalizeChangePackageLimits(limitsValue);
   exactObject(value, [
@@ -405,6 +428,7 @@ export function createChangePackage(value, { limits: limitsValue = {} } = {}) {
     "created",
     "modified",
     "deleted",
+    ...(Object.hasOwn(value ?? {}, "kept") ? ["kept"] : []),
   ]);
   const job = normalizeJob(value.job);
   const proposal = normalizeProposal(value.proposal);
@@ -443,7 +467,7 @@ export function normalizeChangePackageManifest(
     "packageId",
     "packageDigest",
   ]);
-  if (value.schemaVersion !== 1) throw invalid("change package schemaVersion 无效");
+  if (![1, 2].includes(value.schemaVersion)) throw invalid("change package schemaVersion 无效");
   const job = normalizeJob(value.job);
   const proposal = normalizeProposal(value.proposal);
   const grant = normalizeGrant(value.grant);
@@ -455,6 +479,7 @@ export function normalizeChangePackageManifest(
   );
   const changes = normalizeStoredChanges(value.changes, limits);
   const content = manifestContent({ job, proposal, grant, workspace, passedProfiles, changes });
+  if (value.schemaVersion !== content.schemaVersion) throw invalid("change package schemaVersion 与执行身份不一致");
   const packageDigest = sha256Text(value.packageDigest, "packageDigest");
   const packageId = normalizeChangePackageId(value.packageId);
   if (

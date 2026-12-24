@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { StateStore } from "../src/lib/state-store.js";
+import { WorkLedgerService } from "../src/services/work-ledger-service.js";
+import { currentWorkItemExecutionBinding } from "../src/services/work-ledger-pr-source.js";
+import { automaticReviewWorkEligibility } from "../src/domain/automatic-review-policy.js";
+import { normalizeWorkflowEvent } from "../src/domain/workflow-events.js";
 import { normalizeConfirmationPlan } from "../src/domain/confirmation-contract.js";
 import { createReviewHandoff } from "../src/domain/review-handoff.js";
 import { createGitHubReviewProposalConfirmationPlan } from "../src/domain/github-review-proposal-confirmation.js";
@@ -10,8 +18,93 @@ import {
 } from "../src/services/github-review-proposal-handler.js";
 import { createWorkProposalRuntime } from "../src/work-proposal-runtime.js";
 import { ConfirmationQueue, ConfirmationExecutionError } from "../src/services/confirmation-queue.js";
+import { AutomaticReviewPublisher } from "../src/services/automatic-review-publisher.js";
 
 const HEAD_REF_OID = "b".repeat(40);
+
+test("explicit publication reuse bypasses every GitHub publishing path and cannot fall back", async () => {
+  const input = handlerInput();
+  const { contentDigest, ...content } = input.proposal;
+  input.proposal = normalizeBoundWorkProposal({ ...content, payload: { ...content.payload,
+    publicationReuse: { candidateId: "review-publication-candidate-" + "c".repeat(64), materialDigest: "d".repeat(64), coverageDigest: "e".repeat(64) } } });
+  const forbidden = () => assert.fail("reuse must not enter normal confirmation/publication authority");
+  const options = { confirmationProducer: { enqueue: forbidden, get: forbidden, invalidate: forbidden },
+    inputAuthorityVerifier: { verify: forbidden }, actorAccountId: "review-account", automaticReviewPublisher: { publish: forbidden } };
+  const transition = { status: "succeeded", summary: "Existing Review adopted locally", evidence: ["adoption:verified"] };
+  let calls = 0;
+  const handler = new GitHubReviewProposalHandler({ ...options, publicationAdopter: { async handle(value) {
+    calls++; assert.deepEqual(value.proposal, input.proposal); return transition;
+  } } });
+  assert.deepEqual(await handler.handle(input), transition);
+  assert.equal(calls, 1);
+  await assert.rejects(new GitHubReviewProposalHandler(options).handle(input), { code: "REVIEW_PUBLICATION_REUSE_UNAVAILABLE" });
+  const changed = Object.assign(new Error("Coverage changed"), { code: "REVIEW_PUBLICATION_REUSE_COVERAGE_CHANGED" });
+  await assert.rejects(new GitHubReviewProposalHandler({ ...options, publicationAdopter: { async handle() { throw changed; } } }).handle(input), error => error === changed);
+});
+
+test('a lost Review downstream reference recovers the completed receipt after assignment leaves scope', async () => {
+  const clock = () => new Date('2026-10-09T10:00:00.000Z');
+  const store = new MemoryStore(); let writes = 0;
+  const executor = { async execute() { writes++; return { status: 'applied', receipt: {
+    id: 'published-review', url: 'https://github.com/acme/repo/pull/42#pullrequestreview-42', createdAt: clock().toISOString() } }; },
+    async reconcile() { throw new Error('an observed completed Review must not be replayed'); } };
+  const queue = new ConfirmationQueue({ store, exclusiveLease: new Guard(), clock, executor });
+  await queue.recover();
+  const publisher = new AutomaticReviewPublisher({ enabled: true, queue, clock, github: { async readIncomingReviewRequest() {
+    return { kind: 'pull_request', state: 'open', isDraft: false, author: 'developer', currentUser: 'review-account',
+      headRefOid: HEAD_REF_OID, incomingReviewFactsAvailable: true, reviewRecipient: 'review-account',
+      reviewReceivedAt: '2026-10-09T09:00:00Z', reviewReceivedVia: 'assignee', reviewReceivedFrom: 'developer', reviewRequestEventId: 'AE_42' };
+  } } });
+  const first = new GitHubReviewProposalHandler({ confirmationProducer: queue, inputAuthorityVerifier: acceptingVerifier(),
+    actorAccountId: 'review-account', clock, automaticReviewPublisher: publisher });
+  assert.equal((await first.handle(handlerInput())).status, 'succeeded');
+  const restarted = new ConfirmationQueue({ store, exclusiveLease: new Guard(), clock, executor }); await restarted.recover();
+  const expected = normalizeConfirmationPlan(createGitHubReviewProposalConfirmationPlan(handlerInput().proposal,
+    { actorAccountId: 'review-account', legacyRecovery: true }));
+  const observed = await restarted.get(expected.id);
+  for (const key of ['requestedBy', 'actor', 'target', 'display', 'displayedPayloadDigest', 'approvalBindingDigest']) {
+    assert.deepEqual(observed[key], expected[key], key);
+  }
+  const recovery = new GitHubReviewProposalHandler({ confirmationProducer: restarted, actorAccountId: 'review-account', clock,
+    inputAuthorityVerifier: { async verify() { throw new Error('the automatic assignment already moved to the author'); } } });
+  const result = await recovery.handle(handlerInput({ status: 'waiting_retry', attempt: 2, downstreamRef: null }));
+  assert.equal(result.status, 'succeeded');
+  assert.ok(result.evidence.some(value => value.startsWith('confirmation:')));
+  assert.equal(writes, 1);
+  assert.equal((await restarted.readReviewHandoffs()).length, 1);
+});
+
+test("automatic proposals publish once, persist history and recover their handoff without user confirmation", async () => {
+  const clock = () => new Date("2026-10-09T10:00:00.000Z");
+  const store = new MemoryStore();
+  let writes = 0;
+  const executor = {
+    async execute() { writes++; return { status: "applied", receipt: { id: "42", url: "https://github.com/acme/repo/pull/42#pullrequestreview-42", createdAt: clock().toISOString() } }; },
+    async reconcile() { return { status: "unknown", code: "GITHUB_UNAVAILABLE" }; },
+  };
+  const queue = new ConfirmationQueue({ store, exclusiveLease: new Guard(), clock, executor });
+  await queue.recover();
+  const publisher = new AutomaticReviewPublisher({ enabled: true, queue, clock,
+    github: { async readIncomingReviewRequest() { return { kind: "pull_request", state: "open", isDraft: false, author: "developer", currentUser: "review-account", headRefOid: HEAD_REF_OID,
+      incomingReviewFactsAvailable: true, reviewRecipient: "review-account", reviewReceivedAt: "2026-10-09T09:00:00Z", reviewReceivedVia: "assignee", reviewReceivedFrom: "developer", reviewRequestEventId: "AE_42" }; } },
+  });
+  const handler = new GitHubReviewProposalHandler({ confirmationProducer: queue, inputAuthorityVerifier: acceptingVerifier(), actorAccountId: "review-account", clock, automaticReviewPublisher: publisher });
+  const first = await handler.handle(handlerInput());
+  assert.equal(first.status, "succeeded", JSON.stringify(await queue.list({})));
+  assert.equal((await handler.handle(handlerInput())).status, "succeeded");
+  assert.equal(writes, 1);
+  const history = await queue.list({ automatic: true });
+  assert.equal(history.items.length, 1);
+  assert.equal(history.items[0].automaticReview.event, "REQUEST_CHANGES");
+  assert.equal(history.items[0].automaticReview.headRefOid, HEAD_REF_OID);
+  assert.equal(history.items[0].automaticReview.publishedUrl, "https://github.com/acme/repo/pull/42#pullrequestreview-42");
+  const restarted = new ConfirmationQueue({ store, exclusiveLease: new Guard(), clock, executor });
+  await restarted.recover();
+  const pending = await restarted.readReviewHandoffs();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].automaticReview.reviewEvent, "REQUEST_CHANGES");
+  assert.equal(writes, 1);
+});
 
 function inputBindingFor(number, { schemaVersion = 2 } = {}) {
   const binding = {
@@ -124,6 +217,7 @@ class FakeConfirmationProducer {
 
   async get(id) {
     this.getCalls.push(id);
+    if (this.plan === null || this.plan.id !== id) throw Object.assign(new Error("missing"), { code: "CONFIRMATION_NOT_FOUND" });
     return confirmationItem(this.plan, this.status, this.overrides);
   }
 
@@ -223,6 +317,50 @@ test("a pending proposal is idempotently enqueued and waits on its exact confirm
   });
 });
 
+test("restart retires a legacy automatic own-PR COMMENT without a new confirmation or GitHub call", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "dashboard-own-review-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const clock = () => new Date("2026-08-02T03:00:00.000Z");
+  const event = normalizeWorkflowEvent({ schemaVersion: 1, eventType: "pull_request.status",
+    source: { provider: "github", scopeId: "github-dashboard" }, occurredAt: clock().toISOString(),
+    subject: { id: "github:pr:acme/repo#42", repository: "acme/repo", number: 42 },
+    payload: { relation: "authored", author: "REVIEW-ACCOUNT", actionState: "waiting_other", nextAction: "wait_review",
+      headRefOid: HEAD_REF_OID, gitTargetAvailable: true, gitTarget: inputBindingFor(42).gitTarget } });
+  const record = { sequence: 1, event, assignment: { assignmentId: "legacy-review", eventId: event.eventId,
+    target: { type: "role", id: "pr-engineer" }, reason: "pr-events-to-pr-engineer", createdAt: event.occurredAt } };
+  const start = async () => {
+    const store = new StateStore(dir);
+    const ledger = new WorkLedgerService({ store, clock, exclusiveLease: new Guard(), idFactory: () => "test-review",
+      assignmentSource: { readAssignmentBatch: async ({ afterSequence }) => ({ items: afterSequence ? [] : [record],
+        nextSequence: 1, highWatermark: 1, oldestAvailableSequence: 1 }) } });
+    const queue = new ConfirmationQueue({ store, clock, exclusiveLease: new Guard(),
+      executor: { execute: assert.fail, reconcile: assert.fail } });
+    await ledger.recover();
+    await ledger.intake();
+    await queue.recover();
+    return { ledger, queue, store };
+  };
+  const initial = await start();
+  const [root] = (await initial.ledger.listItems()).items;
+  const inputBinding = currentWorkItemExecutionBinding(root);
+  const { contentDigest, ...draft } = proposal();
+  const input = handlerInput({ proposal: normalizeBoundWorkProposal({ ...draft,
+    requestedBy: { roleId: "pr-engineer", workItemId: root.itemId },
+    source: { assignmentId: root.assignmentId, eventId: event.eventId },
+    binding: { ...draft.binding, eventId: event.eventId, inputBinding } }) });
+  const pending = await handler(initial.queue, { pullRequestContextReader: acceptingContextReader("review-account") }).handle(input);
+  const { ledger, queue, store } = await start();
+  const [current] = (await ledger.listItems()).items;
+  assert.equal(automaticReviewWorkEligibility(current, { enabled: true, account: "review-account" }, clock()), "SELF_AUTHORED");
+  const runner = handler(queue, { pullRequestContextReader: { readCurrent: value => ledger.readPullRequestExecutionContext(value) },
+    automaticReviewPublisher: { publish: assert.fail } });
+  const result = await runner.handle({ ...input, status: "waiting_confirmation", attempt: 2, downstreamRef: pending.downstreamRef });
+  assert.equal(result.status, "stale");
+  assert.equal((await queue.get(pending.downstreamRef)).status, "stale");
+  assert.equal((await runner.handle(input)).status, "stale");
+  assert.equal((await store.read("confirmation-queue")).items.length, 1);
+});
+
 test("a self-authored blocking proposal is queued as a COMMENT review", async () => {
   const producer = new FakeConfirmationProducer();
   await handler(producer, {
@@ -234,6 +372,77 @@ test("a self-authored blocking proposal is queued as a COMMENT review", async ()
     producer.enqueueCalls[0].display.actionLabel,
     "确认并以 COMMENT 发布到 GitHub",
   );
+});
+
+test('automatic mode preserves an existing manual own-PR COMMENT without publishing or replacing it', async () => {
+  const producer = new FakeConfirmationProducer();
+  const options = { pullRequestContextReader: acceptingContextReader('review-account') };
+  const waiting = await handler(producer, options).handle(handlerInput());
+  const publisher = new AutomaticReviewPublisher({ enabled: true, queue: { approve: async () => assert.fail('No self Review') },
+    confirmationInvalidator: producer, github: { readIncomingReviewRequest: async () => ({ kind: 'pull_request',
+      incomingReviewFactsAvailable: true, state: 'open', isDraft: false, author: 'review-account',
+      currentUser: 'review-account', headRefOid: HEAD_REF_OID }) } });
+  const result = await handler(producer, { ...options, automaticReviewPublisher: publisher }).handle(handlerInput({
+    status: 'waiting_confirmation', attempt: 2, downstreamRef: waiting.downstreamRef }));
+  assert.equal(result.status, 'waiting_confirmation');
+  assert.equal(producer.status, 'pending');
+  assert.equal(producer.invalidateCalls.length, 0);
+  assert.equal(producer.enqueueCalls.length, 1, 'no replacement confirmation is created');
+});
+
+test('a real manual self COMMENT survives restart and executes only after exact human approval', async () => {
+  const store = new MemoryStore(), clock = () => new Date('2026-08-02T03:00:00.000Z');
+  let executions = 0;
+  const executor = { async execute(envelope) {
+    executions++;
+    assert.equal(envelope.action.reviewEvent, 'COMMENT');
+    assert.equal(envelope.action.inputBinding.headRefOid, HEAD_REF_OID);
+    assert.equal(envelope.execution.requestId, 'manual-self-comment-approval');
+    return { status: 'applied', receipt: { id: 'manual-comment',
+      url: 'https://github.com/acme/repo/pull/42#pullrequestreview-42', createdAt: clock().toISOString() } };
+  }, async reconcile() { assert.fail('A pending human decision cannot execute or reconcile'); } };
+  const queue = new ConfirmationQueue({ store, exclusiveLease: new Guard(), clock, executor });
+  await queue.recover();
+  const publisher = new AutomaticReviewPublisher({ enabled: true, queue, clock, confirmationInvalidator: queue,
+    github: { async readIncomingReviewRequest() { return { kind: 'pull_request', state: 'open', isDraft: false,
+      author: 'review-account', currentUser: 'review-account', headRefOid: HEAD_REF_OID,
+      incomingReviewFactsAvailable: true, assignees: ['review-account'] }; } } });
+  const options = { pullRequestContextReader: acceptingContextReader('review-account'), automaticReviewPublisher: publisher };
+  const first = await handler(queue, options).handle(handlerInput());
+  assert.equal(first.status, 'waiting_confirmation');
+  assert.equal(executions, 0);
+  const restarted = new ConfirmationQueue({ store, exclusiveLease: new Guard(), clock, executor });
+  await restarted.recover();
+  const pending = await restarted.get(first.downstreamRef);
+  assert.equal(pending.status, 'pending');
+  assert.equal(pending.display.payload.action.reviewEvent, 'COMMENT');
+  const approval = { requestId: 'manual-self-comment-approval', expectedQueueRevision: pending.queueRevision,
+    expectedItemRevision: pending.itemRevision, displayedPayloadDigest: pending.displayedPayloadDigest,
+    approvalBindingDigest: pending.approvalBindingDigest };
+  await assert.rejects(restarted.approve(pending.id, { ...approval, expectedItemRevision: pending.itemRevision + 1 }),
+    { code: 'CONFIRMATION_REVISION_CONFLICT' });
+  assert.equal(executions, 0);
+  assert.equal((await restarted.approve(pending.id, approval)).status, 'completed');
+  assert.equal(executions, 1);
+  assert.equal((await handler(restarted, options).handle(handlerInput({ attempt: 2,
+    status: 'waiting_confirmation', downstreamRef: pending.id }))).status, 'succeeded');
+  assert.equal(executions, 1, 'Completed manual publication is not replayed');
+});
+
+test("review authority accepts the ledger's optional feedback digest and keeps rejecting invalid contexts", async () => {
+  for (const extra of [{}, { reviewFeedbackDigest: "a".repeat(64) },
+    { reviewFeedbackDigest: null }, { reviewFeedbackDigest: "invalid" },
+    { reviewFeedbackDigest: "a".repeat(64), unexpected: true }]) {
+    const producer = new FakeConfirmationProducer();
+    const valid = Object.keys(extra).length === 0 ||
+      (Object.keys(extra).length === 1 && extra.reviewFeedbackDigest === "a".repeat(64));
+    const result = await handler(producer, { pullRequestContextReader: { async readCurrent(inputBinding) {
+      return { inputBinding, author: "review-account", ...extra };
+    } } }).handle(handlerInput());
+    assert.equal(producer.enqueueCalls.length, valid ? 1 : 0, JSON.stringify(extra));
+    if (valid) assert.equal(producer.enqueueCalls[0].action.reviewEvent, "COMMENT");
+    else assert.equal(result.status, "stale");
+  }
 });
 
 test("missing author context preserves the proposed verdict", async () => {
@@ -432,6 +641,34 @@ test("revoked target authority prevents enqueue and invalidates an existing conf
     producer.invalidateCalls[0][1].reason,
     "authorization_changed",
   );
+});
+
+test("a revoked historical Review assignment withdraws its pending confirmation", async () => {
+  const producer = new FakeConfirmationProducer();
+  const waiting = await handler(producer).handle(handlerInput());
+  const reader = { async readCurrent() { throw Object.assign(new Error("Assign changed"), {
+    code: "OWNER_REVIEW_ASSIGNMENT_REVOKED" }); } };
+  const result = await handler(producer, { pullRequestContextReader: reader }).handle(handlerInput({
+    status: "waiting_confirmation", downstreamRef: waiting.downstreamRef }));
+  assert.equal(result.status, "stale");
+  assert.equal(producer.invalidateCalls.length, 1);
+  assert.equal(producer.status, "stale");
+});
+
+test("unavailable assignment facts defer a Review without withdrawing or reenqueuing it", async () => {
+  const producer = new FakeConfirmationProducer();
+  const waiting = await handler(producer).handle(handlerInput());
+  const unavailable = Object.assign(new Error("GitHub unavailable"), { code: "OWNER_REVIEW_ASSIGNMENT_UNAVAILABLE" });
+  for (const override of [
+    { pullRequestContextReader: { async readCurrent() { throw unavailable; } } },
+    { pullRequestContextReader: undefined, inputAuthorityVerifier: { async verify() { throw unavailable; } } },
+  ]) {
+    await assert.rejects(handler(producer, override).handle(handlerInput({
+      status: "waiting_confirmation", downstreamRef: waiting.downstreamRef })), { code: unavailable.code });
+  }
+  assert.equal(producer.status, "pending");
+  assert.equal(producer.invalidateCalls.length, 0);
+  assert.equal(producer.enqueueCalls.length, 1);
 });
 
 test("a completed self-authored Review settles after its source authority becomes stale", async () => {

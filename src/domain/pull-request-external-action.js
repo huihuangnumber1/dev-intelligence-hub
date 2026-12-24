@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isHeadRepairExecutionSource } from "./code-execution-source.js";
 import { types as utilTypes } from "node:util";
 
 import { normalizeConfirmationPlan } from "./confirmation-contract.js";
@@ -135,10 +136,6 @@ function denseTextArray(value, name) {
     throw invalid(`${name} 无效`);
   }
   return value.map((entry) => boundedText(entry, name, 2_048));
-}
-
-function clone(value) {
-  return structuredClone(value);
 }
 
 function normalizeStoredProposal(value) {
@@ -320,7 +317,8 @@ function normalizeProposalAction(value, binding) {
     const target = binding.inputBinding.gitTarget;
     if (
       evidence.commit.parents[0] !== target.headRefOid ||
-      evidence.commit.parents[1] !== target.baseRefOid
+      (!isHeadRepairExecutionSource(evidence.executionSource) &&
+        evidence.commit.parents[1] !== target.baseRefOid)
     ) {
       throw invalid("受控 commit 证据 parents 与 PR Git target 不一致");
     }
@@ -605,7 +603,8 @@ function normalizeConfirmationAction(kind, value) {
         inputBinding,
       ) ||
       evidence.commit.parents[0] !== target.headRefOid ||
-      evidence.commit.parents[1] !== target.baseRefOid
+      (!isHeadRepairExecutionSource(evidence.executionSource) &&
+        evidence.commit.parents[1] !== target.baseRefOid)
     ) {
       throw invalid("push 未精确绑定受控 commit 与远程 Head");
     }

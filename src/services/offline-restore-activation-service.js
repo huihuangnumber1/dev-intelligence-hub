@@ -15,7 +15,6 @@ import path from "node:path";
 import { types as utilTypes } from "node:util";
 
 import {
-  RestoreActivationRecordError,
   createRestoreActivationJournal,
   createRestoreActivationReceipt,
   normalizeRestoreActivationJournal,

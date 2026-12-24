@@ -38,13 +38,13 @@
             <span>钉钉信号</span><kbd>5</kbd>
           </button>
           <button class="nav-item" data-view="employees">
-            <span>数字员工</span><kbd>6</kbd>
+            <span>任务与答复</span><kbd>6</kbd>
           </button>
           <button class="nav-item" data-view="memory">
             <span>记忆搜索</span><kbd>7</kbd>
           </button>
-          <button class="nav-item" data-view="workflow">
-            <span>工作流</span><kbd>8</kbd>
+          <button class="nav-item" data-view="workbench">
+            <span>任务工作台</span><kbd>8</kbd>
           </button>
           <button class="nav-item" data-view="work">
             <span>工作台账</span><kbd>9</kbd>
@@ -76,6 +76,8 @@
             <h1 id="page-title" tabindex="-1">今天需要你推动什么</h1>
           </div>
           <div class="topbar-actions">
+            <button class="secondary-button" id="lan-board-open" type="button">局域网查看</button>
+            <button class="secondary-button" id="mobile-pair" type="button" hidden>配对手机</button>
             <span id="last-updated" class="last-updated">尚未刷新</span>
             <button class="refresh-button" id="refresh-button">
               <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -86,7 +88,10 @@
           </div>
         </header>
 
+        <section id="reply-inbox" aria-label="待答复" hidden></section>
+        <button class="secondary-button" type="button" id="issue-publication" data-role-work="developer" hidden></button>
         <div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>
+        <section id="task-runs" class="task-runs" aria-labelledby="task-runs-title"></section>
         <section id="content" aria-live="polite">
           <div class="skeleton-header"></div>
           <div class="skeleton-row"></div>
@@ -100,11 +105,39 @@
       <div id="dialog-content"></div>
     </dialog>
 
+    <dialog id="task-run-dialog" aria-label="当前运行任务详情">
+      <button type="button" class="dialog-close" data-task-run-close aria-label="关闭任务详情">×</button>
+      <div data-task-run-content></div>
+    </dialog>
+
     <dialog id="confirmation-dialog" aria-label="待确认操作">
       <button class="dialog-close confirmation-close" aria-label="稍后确认">×</button>
       <div id="confirmation-content"></div>
     </dialog>
 
+    <dialog id="mobile-dialog" aria-labelledby="mobile-title"></dialog>
+    <dialog id="lan-board-dialog" aria-labelledby="lan-board-title">
+      <div class="detail">
+        <h2 id="lan-board-title">手机与局域网访问</h2>
+        <p>默认只读。仅允许一台 Tailscale 设备时，可为它生成配对码。重新应用设置会撤销配对。</p>
+        <form id="lan-board-form">
+          <label><input type="checkbox" name="enabled"> 允许局域网查看</label>
+          <p><label>本机监听 IPv4 <input name="host" placeholder="192.168.1.20"></label></p>
+          <p><label>允许访问的设备 IPv4，每行一个。使用 Tailscale 时，两端均填写 Tailscale 地址。<br><textarea name="allow" rows="4" placeholder="192.168.1.35"></textarea></label></p>
+          <p><output id="lan-board-status" aria-live="polite"></output></p>
+          <button class="secondary-button" type="submit">应用设置</button>
+          <button class="secondary-button" id="lan-board-close" type="button">关闭窗口</button>
+        </form>
+        <section id="lan-pairing" hidden>
+          <h3>手机控制</h3>
+          <p>配对后可发起开发、测试及答复内部请示，30 天后到期。配置和外部审批仅在电脑上操作。</p>
+          <button type="button" id="lan-code" class="refresh-button">生成配对码</button>
+          <button type="button" id="lan-revoke" class="secondary-button">撤销配对</button>
+          <p><output id="lan-code-status" aria-live="polite"></output></p>
+        </section>
+      </div>
+    </dialog>
+    <script type="module" src="/lan-board-settings.js"></script>
     <script type="module" src="/app.js"></script>
   </body>
 </html>

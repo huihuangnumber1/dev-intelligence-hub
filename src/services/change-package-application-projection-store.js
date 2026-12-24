@@ -1,3 +1,5 @@
+import { applicationRecord, arrayValues, boundedText, deepFreeze, objectFields, safeInteger, PACKAGE_ID, SAFE_ID, SHA256 } from "../domain/change-package-application-record.js";
+import { bindPort } from "./result-reconciler.js";
 import { digestValue } from "../domain/code-executor-contract.js";
 import { OperationQueue } from "../lib/operation-queue.js";
 
@@ -5,13 +7,6 @@ export const CHANGE_PACKAGE_APPLICATION_PROJECTION_STATE_KEY =
   "change-package-application-projections";
 const STATE_KEY = CHANGE_PACKAGE_APPLICATION_PROJECTION_STATE_KEY;
 const MAX_ENTRIES = 1_000;
-const SHA256 = /^[a-f0-9]{64}$/;
-const CONFIRMATION_ID = /^confirmation-change-package-apply-[a-f0-9]{64}$/;
-const PACKAGE_ID = /^change-package-[a-f0-9]{64}$/;
-const RECEIPT_ID = /^change-package-application-[a-f0-9]{64}$/;
-const SAFE_ID = /^[a-z0-9](?:[a-z0-9._-]{0,126}[a-z0-9])?$/i;
-const ERROR_CODE = /^[A-Z][A-Z0-9_]{2,63}$/;
-const INVALID_CONTROL = /[\u0000\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const STATUSES = new Set([
   "pending",
   "applying",
@@ -76,175 +71,12 @@ function stateCorrupted(cause) {
   );
 }
 
-function isPlainObject(value) {
-  return (
-    value !== null &&
-    typeof value === "object" &&
-    !Array.isArray(value) &&
-    [Object.prototype, null].includes(Object.getPrototypeOf(value))
-  );
-}
-
-function objectFields(value, expected, error) {
-  if (!isPlainObject(value)) throw error;
-  const keys = Reflect.ownKeys(value);
-  if (
-    keys.length !== expected.length ||
-    expected.some((key) => !keys.includes(key)) ||
-    keys.some((key) => typeof key !== "string")
-  ) {
-    throw error;
-  }
-  const fields = new Map();
-  for (const key of keys) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    if (!descriptor?.enumerable || !("value" in descriptor)) throw error;
-    fields.set(key, descriptor.value);
-  }
-  return fields;
-}
-
-function arrayValues(value, maximum, error) {
-  if (
-    !Array.isArray(value) ||
-    Object.getPrototypeOf(value) !== Array.prototype ||
-    value.length > maximum ||
-    Reflect.ownKeys(value).length !== value.length + 1
-  ) {
-    throw error;
-  }
-  const result = [];
-  for (let index = 0; index < value.length; index += 1) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, `${index}`);
-    if (!descriptor?.enumerable || !("value" in descriptor)) throw error;
-    result.push(descriptor.value);
-  }
-  return result;
-}
-
-function boundedText(value, maximumBytes, pattern, error) {
-  if (
-    typeof value !== "string" ||
-    value.length === 0 ||
-    INVALID_CONTROL.test(value) ||
-    Buffer.byteLength(value, "utf8") > maximumBytes ||
-    (pattern !== null && !pattern.test(value))
-  ) {
-    throw error;
-  }
-  return value;
-}
-
-function safeInteger(value, minimum, error) {
-  if (!Number.isSafeInteger(value) || Object.is(value, -0) || value < minimum) {
-    throw error;
-  }
-  return value;
-}
-
-function timestamp(value, error) {
-  if (
-    typeof value !== "string" ||
-    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value) ||
-    !Number.isFinite(Date.parse(value)) ||
-    new Date(Date.parse(value)).toISOString() !== value
-  ) {
-    throw error;
-  }
-  return value;
-}
-
-function normalizeRequestedBy(value, error) {
-  const fields = objectFields(value, ["roleId", "workItemId"], error);
-  return {
-    roleId: boundedText(fields.get("roleId"), 128, SAFE_ID, error),
-    workItemId: boundedText(fields.get("workItemId"), 256, null, error),
-  };
-}
-
-function normalizeJob(value, error) {
-  const fields = objectFields(value, ["id", "revision", "recordDigest"], error);
-  return {
-    id: boundedText(fields.get("id"), 128, SAFE_ID, error),
-    revision: safeInteger(fields.get("revision"), 1, error),
-    recordDigest: boundedText(fields.get("recordDigest"), 64, SHA256, error),
-  };
-}
-
-function expectedReceiptId(confirmationId, approvalBindingDigest) {
-  return `change-package-application-${digestValue({
-    confirmationId,
-    approvalBindingDigest,
-  })}`;
-}
-
-function normalizeReceipt(value, confirmationId, approvalBindingDigest, error) {
-  if (value === null) return null;
-  const fields = objectFields(value, ["id", "createdAt"], error);
-  const id = boundedText(fields.get("id"), 91, RECEIPT_ID, error);
-  if (id !== expectedReceiptId(confirmationId, approvalBindingDigest)) {
-    throw error;
-  }
-  return { id, createdAt: timestamp(fields.get("createdAt"), error) };
-}
-
-function normalizeFailure(value, error) {
-  if (value === null) return null;
-  const fields = objectFields(
-    value,
-    ["code", "outcome", "retryable", "at"],
-    error,
-  );
-  const code = boundedText(fields.get("code"), 64, ERROR_CODE, error);
-  const outcome = fields.get("outcome");
-  const retryable = fields.get("retryable");
-  if (
-    !new Set(["absent", "unknown"]).has(outcome) ||
-    typeof retryable !== "boolean" ||
-    retryable !== (outcome === "absent")
-  ) {
-    throw error;
-  }
-  return { code, outcome, retryable, at: timestamp(fields.get("at"), error) };
-}
-
 function normalizeEntry(value, error) {
   const fields = objectFields(value, ENTRY_KEYS, error);
-  const confirmationId = boundedText(
-    fields.get("confirmationId"),
-    128,
-    CONFIRMATION_ID,
-    error,
-  );
-  const approvalBindingDigest = boundedText(
-    fields.get("approvalBindingDigest"),
-    64,
-    SHA256,
-    error,
-  );
-  const packageId = boundedText(fields.get("packageId"), 79, PACKAGE_ID, error);
-  const packageDigest = boundedText(
-    fields.get("packageDigest"),
-    64,
-    SHA256,
-    error,
-  );
-  if (packageId !== `change-package-${packageDigest}`) throw error;
-  const createdAt = timestamp(fields.get("createdAt"), error);
-  const updatedAt = timestamp(fields.get("updatedAt"), error);
-  if (Date.parse(createdAt) > Date.parse(updatedAt)) throw error;
+  const record = applicationRecord(fields, error);
+  const { receipt, failure, rejectedAt, updatedAt } = record;
   const status = fields.get("status");
   if (!STATUSES.has(status)) throw error;
-  const receipt = normalizeReceipt(
-    fields.get("receipt"),
-    confirmationId,
-    approvalBindingDigest,
-    error,
-  );
-  const failure = normalizeFailure(fields.get("failure"), error);
-  const rejectedAt = fields.get("rejectedAt") === null
-    ? null
-    : timestamp(fields.get("rejectedAt"), error);
   if (
     (status === "rejected" &&
       (rejectedAt === null || receipt !== null || failure !== null)) ||
@@ -263,22 +95,7 @@ function normalizeEntry(value, error) {
   ) {
     throw error;
   }
-  return {
-    confirmationId,
-    approvalBindingDigest,
-    requestedBy: normalizeRequestedBy(fields.get("requestedBy"), error),
-    job: normalizeJob(fields.get("job"), error),
-    packageId,
-    packageDigest,
-    workspaceId: boundedText(fields.get("workspaceId"), 128, SAFE_ID, error),
-    itemRevision: safeInteger(fields.get("itemRevision"), 1, error),
-    createdAt,
-    updatedAt,
-    status,
-    receipt,
-    failure,
-    rejectedAt,
-  };
+  return { ...record, status };
 }
 
 function normalizeEntries(value, error) {
@@ -384,40 +201,6 @@ function normalizeSnapshot(value) {
     throw error;
   }
   return deepFreeze({ sourceRevision, sourceSnapshotDigest, entries });
-}
-
-function boundMethod(value, method, name) {
-  if (value === null || (typeof value !== "object" && typeof value !== "function")) {
-    throw new TypeError(`${name} is invalid`);
-  }
-  let owner = value;
-  while (owner !== null) {
-    const descriptor = Object.getOwnPropertyDescriptor(owner, method);
-    if (descriptor) {
-      if (!("value" in descriptor) || typeof descriptor.value !== "function") {
-        throw new TypeError(`${name} is invalid`);
-      }
-      return descriptor.value.bind(value);
-    }
-    owner = Object.getPrototypeOf(owner);
-  }
-  throw new TypeError(`${name} is invalid`);
-}
-
-function bindPort(value, methods, name) {
-  return Object.freeze(
-    Object.fromEntries(
-      methods.map((method) => [method, boundMethod(value, method, name)]),
-    ),
-  );
-}
-
-function deepFreeze(value) {
-  if (value === null || typeof value !== "object" || Object.isFrozen(value)) {
-    return value;
-  }
-  for (const child of Object.values(value)) deepFreeze(child);
-  return Object.freeze(value);
 }
 
 function sameValue(left, right) {

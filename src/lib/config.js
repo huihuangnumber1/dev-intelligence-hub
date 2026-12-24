@@ -1,10 +1,7 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  createSafeDisabledConfiguration,
-  normalizeConfigurationDocument,
-} from "../domain/configuration-contract.js";
+import { createSafeDisabledConfiguration } from "../domain/configuration-contract.js";
 
 export { createSafeDisabledConfiguration };
 
@@ -345,16 +342,6 @@ export async function loadConfigBootstrap() {
         },
       };
     }
-    throw error;
-  }
-}
-
-export async function loadConfig() {
-  const base = await readBaseConfig();
-  try {
-    return mergeConfig(base, await readLocalConfig());
-  } catch (error) {
-    if (error.code === "ENOENT") return base;
     throw error;
   }
 }

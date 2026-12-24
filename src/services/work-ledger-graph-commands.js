@@ -1,4 +1,8 @@
 import { normalizeWorkGraphAcceptanceContract } from "../domain/work-graph-contract.js";
+import { hasPendingHostContextRecovery } from "./work-ledger-host-context-recovery.js";
+import { hasPendingCiMaterialRecovery } from "./work-ledger-ci-material-recovery.js";
+import { crossRootPullRequestCutoverPendingId, isWorkGraphDeliveryReviewWait } from './work-ledger-pr-cutover-commands.js';
+import { assertWorkLedgerGraphClaimable } from "./work-ledger-graph.js";
 import {
   normalizeStoredWorkflowEvent,
   normalizeWorkflowEvent,
@@ -17,6 +21,7 @@ import {
 } from "./work-ledger-transitions.js";
 import {
   boundedLedgerString,
+  boundedLedgerText,
   canonicalLedgerValue,
   hasExactLedgerKeys,
   normalizeLedgerTarget,
@@ -56,6 +61,20 @@ const CHILD_PARENT_STATUSES = new Set([
   "queued",
   "working",
 ]);
+
+function retryParentReady(state, parent, now) {
+  if (parent.status !== "retry_wait" || !Number.isFinite(Date.parse(parent.availableAt)) ||
+      Date.parse(parent.availableAt) > Date.parse(now)) return false;
+  try {
+    // A due retry follows ordinary claim readiness. Failed or unfinished
+    // children still require their existing, separately verified recovery.
+    assertWorkLedgerGraphClaimable(state, parent.itemId);
+    return true;
+  } catch (error) {
+    if (error?.code === "WORK_LEDGER_GRAPH_BLOCKED") return false;
+    throw error;
+  }
+}
 
 function graphCommandError(message, statusCode = 400) {
   return workLedgerError(
@@ -125,13 +144,12 @@ function normalizeChildWork(value) {
   if (!hasExactLedgerKeys(value, ["title", "description"])) {
     throw graphCommandError("子任务工作说明无效");
   }
+  let description;
+  try { description = boundedLedgerText(value.description, "work.description", 16 * 1024); }
+  catch { throw graphCommandError("work.description 无效"); }
   return {
     title: graphCommandString(value.title, "work.title", 256),
-    description: graphCommandString(
-      value.description,
-      "work.description",
-      16 * 1024,
-    ),
+    description,
   };
 }
 
@@ -344,9 +362,10 @@ export function planWorkGraphChildCreation({ state, input, clock }) {
 
   assertExpectedWorkGraphRevision(command.expectedGraphRevision, state);
   assertTaskRevisionBindings(state, command.expectedTaskRevisions);
+  const retryReady = retryParentReady(state, parent, now);
   if (
     !["assignment", "graph_task", "source_root"].includes(parent.kind) ||
-    !CHILD_PARENT_STATUSES.has(parent.status)
+    (!CHILD_PARENT_STATUSES.has(parent.status) && !retryReady && !hasPendingHostContextRecovery(state, parent) && !hasPendingCiMaterialRecovery(state, parent))
   ) {
     throw workLedgerError(
       "WORK_LEDGER_GRAPH_PARENT_CONFLICT",
@@ -546,6 +565,10 @@ export function planWorkGraphCancellation({ state, input, clock }) {
   );
   const changed = scope.filter(({ status }) => CANCELLABLE_STATUSES.has(status));
   const changedItemIds = new Set(changed.map(({ itemId: changedId }) => changedId));
+  if (state.items.some(item => changedItemIds.has(crossRootPullRequestCutoverPendingId(item)) &&
+      isWorkGraphDeliveryReviewWait(state, item))) {
+    throw workLedgerError('WORK_LEDGER_CANCELLATION_UNSAFE', '接管来源仍关联待审核交付，不能直接取消', 409);
+  }
   if (
     unsafe.length > 0 ||
     activeAncestorItems(state, root).length > 0 ||

@@ -2,6 +2,7 @@ import {
   DEFAULT_ISSUE_ACTIVE_WINDOW_DAYS,
   prioritize,
 } from "./prioritizer.js";
+import { isPersonalPullRequest } from './pr-responsibility.js';
 
 const DAY_MS = 86_400_000;
 
@@ -32,14 +33,6 @@ function newestUpdatedFirst(items) {
   );
 }
 
-function issueActiveWindowCutoff(refreshedAt, options) {
-  const days = Number.isSafeInteger(options?.issueActiveWindowDays) &&
-      options.issueActiveWindowDays > 0
-    ? options.issueActiveWindowDays
-    : DEFAULT_ISSUE_ACTIVE_WINDOW_DAYS;
-  return Date.parse(refreshedAt) - days * DAY_MS;
-}
-
 function automaticWorkEligible(item, issueCutoff) {
   if (item.kind === "pull_request") return item.actionState !== "historical";
   if (item.kind !== "issue") return true;
@@ -49,8 +42,11 @@ function automaticWorkEligible(item, issueCutoff) {
 }
 
 export function buildDashboard(snapshot, previousSnapshot = null, options = {}) {
-  const issueCutoff = issueActiveWindowCutoff(snapshot.refreshedAt, options);
-  const prioritized = prioritize(snapshot.items, snapshot.refreshedAt, options)
+  const issueActiveWindowDays = Number.isSafeInteger(options?.issueActiveWindowDays) && options.issueActiveWindowDays > 0
+    ? options.issueActiveWindowDays : DEFAULT_ISSUE_ACTIVE_WINDOW_DAYS;
+  const issueCutoff = Date.parse(snapshot.refreshedAt) - issueActiveWindowDays * DAY_MS;
+  const personalItems = snapshot.items.filter(item => item.kind !== 'pull_request' || isPersonalPullRequest(item));
+  const prioritized = prioritize(personalItems, snapshot.refreshedAt, options)
     .map((item) => {
       const eligible = automaticWorkEligible(item, issueCutoff);
       return {
@@ -62,11 +58,14 @@ export function buildDashboard(snapshot, previousSnapshot = null, options = {}) 
     });
   const completedIds = new Set(snapshot.items.map((item) => item.id));
   const recentlyCompleted = (previousSnapshot?.items || [])
+    .filter(item => item.kind !== 'pull_request' || isPersonalPullRequest(item))
+    .filter(item => item.kind !== 'pull_request' || ['closed', 'merged'].includes(item.state?.toLowerCase()))
     .filter((item) => !completedIds.has(item.id))
     .slice(0, 8);
 
   return {
     meta: {
+      issueActiveWindowDays,
       refreshedAt: snapshot.refreshedAt,
       durationMs: snapshot.durationMs,
       sources: snapshot.sources,
@@ -126,6 +125,7 @@ export function buildDashboard(snapshot, previousSnapshot = null, options = {}) 
           "mention",
           "todo",
           "conversation",
+          "mail",
         ].includes(item.kind),
       ),
       versions: newestVersionsFirst(snapshot.versions || []),

@@ -1,5 +1,7 @@
 import { currentWorkItemEvent } from "./work-ledger-pr-source.js";
+import { hasActiveIssueWork } from "../domain/work-goal-ownership.js";
 import { moveWorkItem } from "./work-ledger-transitions.js";
+import { createWorkGraphDeliveryRecord } from "./work-ledger-graph.js";
 
 const LIFECYCLE_EVENTS = new Set([
   "issue.completed",
@@ -107,7 +109,7 @@ export function createIssueSettlementIndex(itemsById) {
 }
 
 export function indexIssueSettlementItem(index, item) {
-  const key = issueSubjectKey(workItemEvent(item));
+  const key = issueSubjectKey(item.issueUpdate ?? workItemEvent(item));
   if (key !== null) {
     const subjectItems = index.itemsBySubject.get(key) ?? [];
     subjectItems.push(item);
@@ -177,6 +179,7 @@ function settleIssueWorkItems({
   const settled = [];
   for (const itemId of itemIds) {
     const item = itemsById.get(itemId);
+    if (reason === ISSUE_OUTSIDE_ACTIVE_WINDOW_REASON && hasActiveIssueWork(item)) continue;
     if (!SETTLEABLE_STATUSES.has(item.status)) continue;
     const outbox = item.activeIntentId === null
       ? null
@@ -187,11 +190,25 @@ function settleIssueWorkItems({
         failActiveIntent(outbox, event, reason, now),
       );
     }
-    itemsById.set(itemId, moveWorkItem(item, {
+    const updated = moveWorkItem(item, {
       status: "cancelled",
       now,
       reason,
-    }));
+    });
+    const pending = item.graph?.deliveries.at(-1);
+    if (pending?.status === "submitted") {
+      const rejected = createWorkGraphDeliveryRecord({
+        deliverableId: pending.deliverableId, revision: pending.revision + 1,
+        contractRevision: pending.contractRevision, status: "rejected",
+        summary: reason, evidence: pending.evidence,
+      }, now);
+      updated.graph = { ...item.graph, deliveries: [...item.graph.deliveries, rejected] };
+      timelineEvents.push({ itemId, type: "graph_delivery_rejected", at: now, actorId: "work-ledger-system",
+        details: { contractRevision: rejected.contractRevision, deliverableId: rejected.deliverableId,
+          deliveryRevision: rejected.revision, submittedDeliveryRevision: pending.revision,
+          reason, taskStatus: "cancelled" } });
+    }
+    itemsById.set(itemId, updated);
     settled.push(itemId);
     timelineEvents.push({
       itemId,
@@ -210,6 +227,17 @@ function settleIssueWorkItems({
 
 export function isIssueScopeLifecycleEvent(event) {
   return LIFECYCLE_EVENTS.has(event?.eventType);
+}
+
+// Preserve the assignment and any sealed action. The next decision reads the
+// latest evidence alongside the original request, even after process restart.
+export function activeIssueAssignment(index, itemsById, event, target) {
+  if (!["issue.updated", "issue.classified", "issue.status", "issue.observed", "issue.created"].includes(event.eventType) ||
+      event.payload?.state === "closed") return null;
+  const candidates = index.itemsBySubject.get(issueSubjectKey(event)) ?? [];
+  return candidates.map(entry => itemsById.get(entry.itemId)).find(item =>
+    (item.event.eventType === "issue.owner_requested" || (target.type === "role" && target.id === "developer")) &&
+    hasActiveIssueWork(item)) ?? null;
 }
 
 export function settleIssueScope({
@@ -274,7 +302,7 @@ export function retireInactiveIssueCandidates({
   const candidatesBySubject = new Map();
   for (const itemId of candidateItemIds) {
     const item = itemsById.get(itemId);
-    if (item === undefined) continue;
+    if (item === undefined || hasActiveIssueWork(item)) continue;
     const event = workItemEvent(item);
     const updatedAt = Date.parse(event?.payload?.updatedAt);
     if (

@@ -150,6 +150,23 @@ function requireFixturePowerShell(script, label) {
   );
 }
 
+function setFixtureOwners(files) {
+  requireFixturePowerShell(String.raw`
+$ErrorActionPreference = 'Stop'
+foreach ($target in @(${files.map(file => "(" + decodedPathExpression(file) + ")").join(",")})) {
+    $file = [IO.FileInfo]::new($target)
+    $acl = $file.GetAccessControl([Security.AccessControl.AccessControlSections]::Owner)
+    $acl.SetOwner([Security.Principal.WindowsIdentity]::GetCurrent().User)
+    $file.SetAccessControl($acl)
+}
+`, "set fixture owner");
+}
+
+async function writeOwnedFixture(file, data, options) {
+  await writeFile(file, data, options);
+  setFixtureOwners([file]);
+}
+
 function protectFixtureDirectory(directory, { inheritedWorldRead = false } = {}) {
   const target = decodedPathExpression(directory);
   requireFixturePowerShell(String.raw`
@@ -323,7 +340,7 @@ async function makeNativeBoundHarness(root) {
     harnessSource = harnessSource.slice(0, start) + widenedBlock + harnessSource.slice(end);
   }
   const harnessPath = path.join(root, "native-bound-harness.ps1");
-  await writeFile(harnessPath, harnessSource, { encoding: "utf8", flag: "wx" });
+  await writeOwnedFixture(harnessPath, harnessSource, { encoding: "utf8", flag: "wx" });
   return harnessPath;
 }
 
@@ -1051,8 +1068,8 @@ test("Windows source admission is handle-bound across size, link, owner, ACL, an
   const signal = AbortSignal.timeout(120_000);
   const normal = path.join(root, "normal.json");
   const maximum = path.join(root, "maximum.json");
-  await writeFile(normal, Buffer.from("fictional-normal-auth"));
-  await writeFile(maximum, Buffer.alloc(CREDENTIAL_LIMIT, 0x6d));
+  await writeOwnedFixture(normal, Buffer.from("fictional-normal-auth"));
+  await writeOwnedFixture(maximum, Buffer.alloc(CREDENTIAL_LIMIT, 0x6d));
 
   assert.deepEqual(
     await port.readSource({ file: normal, maximumBytes: 65_536, signal }),
@@ -1084,11 +1101,11 @@ test("Windows source admission is handle-bound across size, link, owner, ACL, an
   const hardlinkSource = path.join(root, "hardlink-source.json");
   const hardlinkAlias = path.join(root, "hardlink-alias.json");
   const dangerous = path.join(root, "dangerous-write-ace.json");
-  await writeFile(empty, Buffer.alloc(0));
-  await writeFile(oversized, Buffer.alloc(65_537, 1));
-  await writeFile(hardlinkSource, Buffer.from("fictional-hardlink"));
+  await writeOwnedFixture(empty, Buffer.alloc(0));
+  await writeOwnedFixture(oversized, Buffer.alloc(65_537, 1));
+  await writeOwnedFixture(hardlinkSource, Buffer.from("fictional-hardlink"));
   await link(hardlinkSource, hardlinkAlias);
-  await writeFile(dangerous, Buffer.from("fictional-dangerous-acl"));
+  await writeOwnedFixture(dangerous, Buffer.from("fictional-dangerous-acl"));
   addWorldWriteAce(dangerous);
 
   for (const fixture of [
@@ -1123,7 +1140,7 @@ test("Windows source admission is handle-bound across size, link, owner, ACL, an
 
   await t.test("rejects a wrong-owner source when owner reassignment is available", async (t) => {
     const wrongOwner = path.join(root, "wrong-owner.json");
-    await writeFile(wrongOwner, Buffer.from("fictional-wrong-owner"));
+    await writeOwnedFixture(wrongOwner, Buffer.from("fictional-wrong-owner"));
     const ownership = trySetAdministratorsOwner(wrongOwner);
     if (ownership.status !== 0) {
       assert.equal(
@@ -1150,8 +1167,8 @@ test("Windows source admission is handle-bound across size, link, owner, ACL, an
     const holding = path.join(root, "racing-holding.json");
     const generationA = Buffer.alloc(65_536, 0x41);
     const generationB = Buffer.alloc(65_536, 0x42);
-    await writeFile(racing, generationA);
-    await writeFile(spare, generationB);
+    await writeOwnedFixture(racing, generationA);
+    await writeOwnedFixture(spare, generationB);
     let running = true;
     const racer = (async () => {
       while (running) {
@@ -1245,7 +1262,7 @@ test("native PowerShell enforces 192 KiB private and 384 KiB packet bounds", {
   const directory = await frozenDirectory(root);
   const oversized = Buffer.alloc(PRIVATE_FILE_LIMIT + 1, 0x62);
   const oversizedRead = path.join(root, "oversized-read.json");
-  await writeFile(oversizedRead, oversized);
+  await writeOwnedFixture(oversizedRead, oversized);
 
   await t.test("accepts a 192 KiB private file through normal PowerShell packets", async () => {
     const maximum = Buffer.alloc(PRIVATE_FILE_LIMIT, 0x61);
@@ -1327,7 +1344,7 @@ test("native PowerShell enforces 192 KiB private and 384 KiB packet bounds", {
   await t.test("replace-private rejects oversized raw bytes without mutation", async () => {
     const state = path.join(root, "state.json");
     const initial = Buffer.from("fictional-before-oversized-replace");
-    await writeFile(state, initial);
+    await writeOwnedFixture(state, initial);
     assert.deepEqual(invokeNativeHelper({
       schemaVersion: 1,
       operation: "replace-private",
@@ -1361,7 +1378,7 @@ test("native C# independently separates credential and private-file bounds", {
   await t.test("ReadPrivate accepts 192 KiB and rejects the next byte", async () => {
     const maximum = Buffer.alloc(PRIVATE_FILE_LIMIT, 0x75);
     const maximumName = "private-maximum.json";
-    await writeFile(path.join(root, maximumName), maximum);
+    await writeOwnedFixture(path.join(root, maximumName), maximum);
     const accepted = invokeNativeHelper({
       schemaVersion: 1,
       operation: "read-private",
@@ -1378,7 +1395,7 @@ test("native C# independently separates credential and private-file bounds", {
     oversized.set(Buffer.from(privateMarker));
     const oversizedName = "private-over-limit.json";
     const oversizedPath = path.join(root, oversizedName);
-    await writeFile(oversizedPath, oversized);
+    await writeOwnedFixture(oversizedPath, oversized);
     const rejected = invokeNativeHelper({
       schemaVersion: 1,
       operation: "read-private",
@@ -1396,7 +1413,7 @@ test("native C# independently separates credential and private-file bounds", {
   await t.test("ReadSource remains independently capped at 65,536 bytes", async () => {
     const maximum = Buffer.alloc(CREDENTIAL_LIMIT, 0x73);
     const maximumPath = path.join(root, "source-maximum.json");
-    await writeFile(maximumPath, maximum);
+    await writeOwnedFixture(maximumPath, maximum);
     const accepted = invokeNativeHelper({
       schemaVersion: 1,
       operation: "read-source",
@@ -1407,7 +1424,7 @@ test("native C# independently separates credential and private-file bounds", {
     assert.deepEqual(Buffer.from(accepted.bytesBase64, "base64"), maximum);
 
     const oversizedPath = path.join(root, "source-over-limit.json");
-    await writeFile(oversizedPath, Buffer.alloc(CREDENTIAL_LIMIT + 1, 0x74));
+    await writeOwnedFixture(oversizedPath, Buffer.alloc(CREDENTIAL_LIMIT + 1, 0x74));
     const rejected = invokeNativeHelper({
       schemaVersion: 1,
       operation: "read-source",
@@ -1439,7 +1456,7 @@ test("native C# independently separates credential and private-file bounds", {
     await assert.rejects(lstat(path.join(root, "new-over-limit.json")), { code: "ENOENT" });
 
     const state = path.join(root, "replace-state.json");
-    await writeFile(state, Buffer.from("fictional-before-native-bound-replace"));
+    await writeOwnedFixture(state, Buffer.from("fictional-before-native-bound-replace"));
     assert.deepEqual(invokeNativeHelper({
       schemaVersion: 1,
       operation: "replace-private",
@@ -1498,8 +1515,8 @@ test("Windows private operations use a pinned directory and atomic verified repl
     { code: "CODEX_CREDENTIAL_FILE_OPERATION_FAILED" },
   );
 
-  await writeFile(staleTemporary, Buffer.from("fictional-stale-temp"));
-  await writeFile(retained, Buffer.from("fictional-retained"));
+  await writeOwnedFixture(staleTemporary, Buffer.from("fictional-stale-temp"));
+  await writeOwnedFixture(retained, Buffer.from("fictional-retained"));
   await port.replacePrivate({ directory, name: "state.json", bytes: replacement, signal });
   assert.deepEqual(await readFile(state), replacement);
   assert.equal((await readdir(root)).some((name) => name.startsWith("state.tmp.")), false);
@@ -1590,14 +1607,10 @@ test("concurrent Windows replacement helpers serialize through final verificatio
   });
 
   for (let round = 0; round < 2; round += 1) {
-    await Promise.all(Array.from({ length: 24 }, (_, index) =>
-      writeFile(
-        path.join(
-          root,
-          `state.tmp.${1_000 + round}.${index.toString(16).padStart(32, "0")}`,
-        ),
-        Buffer.alloc(8 * 1024, index),
-      )));
+    const files = Array.from({ length: 24 }, (_, index) =>
+      path.join(root, `state.tmp.${1_000 + round}.${index.toString(16).padStart(32, "0")}`));
+    await Promise.all(files.map((file, index) => writeFile(file, Buffer.alloc(8 * 1024, index))));
+    setFixtureOwners(files);
     const payloads = Array.from(
       { length: 8 },
       (_, index) => Buffer.alloc(CREDENTIAL_LIMIT, 0x41 + round * 8 + index),

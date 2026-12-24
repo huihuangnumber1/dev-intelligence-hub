@@ -1,3 +1,4 @@
+import { requirePort, positiveInteger, nextAttemptAt, terminal, normalizeFailure, normalizeHandlerInput } from "./work-proposal-handler.js";
 import { digestValue } from "../domain/code-executor-contract.js";
 import {
   normalizeConfirmationPlan,
@@ -6,11 +7,6 @@ import {
 import { createPullRequestExternalActionConfirmationPlan } from "../domain/pull-request-external-action.js";
 import { samePullRequestExecutionBinding } from "../domain/pull-request-execution-binding.js";
 import {
-  WORK_PROPOSAL_STATUSES,
-  assertWorkProposalExactKeys,
-  isTerminalWorkProposalStatus,
-  normalizeWorkProposalTimestamp,
-  safeWorkProposalInteger,
   workProposalDataEntries,
   workProposalError,
 } from "../domain/work-proposal-contract.js";
@@ -24,9 +20,6 @@ const ACTION_NAMES = Object.freeze({
   pull_request_merge: "merge",
 });
 const ALL_ACTIONS = new Set(Object.values(ACTION_NAMES));
-const ACTIVE_PROPOSAL_STATUSES = new Set(
-  WORK_PROPOSAL_STATUSES.filter((status) => !isTerminalWorkProposalStatus(status)),
-);
 const CONFIRMATION_STATUSES = new Set([
   "pending",
   "executing",
@@ -67,15 +60,6 @@ function invalidConfirmation(message = "GitHub PR 外部动作确认结果无效
   );
 }
 
-function requirePort(value, methods, name) {
-  if (!value || methods.some((method) => typeof value[method] !== "function")) {
-    throw new TypeError(`${name} is invalid`);
-  }
-  return Object.fromEntries(
-    methods.map((method) => [method, value[method].bind(value)]),
-  );
-}
-
 function normalizeEnabledActions(value = []) {
   if (
     !Array.isArray(value) ||
@@ -88,68 +72,6 @@ function normalizeEnabledActions(value = []) {
     throw new TypeError("enabledActions is invalid");
   }
   return new Set(value);
-}
-
-function normalizeHandlerInput(value) {
-  const error = invalidProposal();
-  assertWorkProposalExactKeys(
-    value,
-    ["proposal", "status", "attempt", "downstreamRef"],
-    error,
-  );
-  if (!ACTIVE_PROPOSAL_STATUSES.has(value.status)) throw error;
-  if (value.downstreamRef !== null && typeof value.downstreamRef !== "string") {
-    throw error;
-  }
-  return {
-    proposal: value.proposal,
-    status: value.status,
-    attempt: safeWorkProposalInteger(value.attempt, "attempt", {
-      minimum: 1,
-      error,
-    }),
-    downstreamRef: value.downstreamRef,
-  };
-}
-
-function normalizeClock(clock) {
-  let value;
-  try {
-    value = clock();
-  } catch (cause) {
-    throw new TypeError("clock failed", { cause });
-  }
-  return normalizeWorkProposalTimestamp(value, new TypeError("clock is invalid"));
-}
-
-function positiveInteger(value, name, maximum) {
-  if (!Number.isSafeInteger(value) || value < 1 || value > maximum) {
-    throw new TypeError(`${name} is invalid`);
-  }
-  return value;
-}
-
-function normalizeFailure(value, error) {
-  assertWorkProposalExactKeys(
-    value,
-    ["code", "outcome", "retryable", "at"],
-    error,
-  );
-  if (
-    typeof value.code !== "string" ||
-    !/^[A-Z][A-Z0-9_]{0,127}$/.test(value.code) ||
-    !["absent", "unknown"].includes(value.outcome) ||
-    typeof value.retryable !== "boolean" ||
-    value.retryable !== (value.outcome === "absent")
-  ) {
-    throw error;
-  }
-  return {
-    code: value.code,
-    outcome: value.outcome,
-    retryable: value.retryable,
-    at: normalizeWorkProposalTimestamp(value.at, error),
-  };
 }
 
 function normalizeConfirmationItem(value, expected) {
@@ -228,24 +150,10 @@ function normalizeConfirmationItem(value, expected) {
   };
 }
 
-function nextAttemptAt(clock, pollIntervalMs) {
-  return new Date(
-    Date.parse(normalizeClock(clock)) + pollIntervalMs,
-  ).toISOString();
-}
-
 function actionName(plan) {
   const result = ACTION_NAMES[plan.action.type];
   if (result === undefined) throw invalidProposal("外部动作类型无效");
   return result;
-}
-
-function terminal(status, summary, item, evidence = []) {
-  return {
-    status,
-    summary,
-    evidence: [`confirmation:${item.id}`, ...evidence],
-  };
 }
 
 function completedEvidence(item, confirmationAction) {
@@ -356,7 +264,7 @@ export class PullRequestExternalActionProposalHandler {
   }
 
   async handle(value) {
-    const input = normalizeHandlerInput(value);
+    const input = normalizeHandlerInput(value, invalidProposal());
     const plan = createPullRequestExternalActionConfirmationPlan(
       input.proposal,
       { actorAccountId: this.#actorAccountId },

@@ -5,10 +5,7 @@ import {
   WORK_GRAPH_DEFAULT_LIMITS,
   WorkGraphError,
   createWorkGraphSnapshot,
-  deriveParentTaskOutcome,
-  getBlockedWorkGraphTasks,
-  getParallelReadyWorkGraphTaskIds,
-  getReadyWorkGraphTaskIds,
+  normalizeWorkGraphDelivery,
   normalizeWorkGraphSnapshot,
   validateWorkGraphTransition,
 } from "../src/domain/work-graph-contract.js";
@@ -81,6 +78,70 @@ function draft(tasks, overrides = {}) {
 function hasCode(code) {
   return (error) => error instanceof WorkGraphError && error.code === code;
 }
+
+test("delivery summaries preserve multiline Chinese Markdown and existing ASCII reports", () => {
+  for (const summary of [
+    "Implementation and tests are complete",
+    "  ## 复审结果\n\n- 当前 Head 已核对\r\n\t证据：完整差异和原始反馈\r保留产品验证限制  ",
+  ]) {
+    const normalized = normalizeWorkGraphDelivery(delivery({ summary }));
+    assert.equal(normalized.summary, summary);
+    assert.ok(Object.isFrozen(normalized));
+    const snapshot = createWorkGraphSnapshot(
+      draft([task("review", { revision: 2, deliveries: [normalized] })]),
+    );
+    const restored = normalizeWorkGraphSnapshot(JSON.parse(JSON.stringify(snapshot)));
+    assert.deepEqual(restored, snapshot);
+    assert.equal(restored.tasks[0].deliveries[0].summary, summary);
+  }
+});
+
+test("delivery summaries keep the UTF-8 byte limit and reject non-prose controls", () => {
+  for (const summary of ["x".repeat(16_384), `${"审".repeat(5_461)}\n`]) {
+    assert.equal(Buffer.byteLength(summary, "utf8"), 16_384);
+    assert.equal(normalizeWorkGraphDelivery(delivery({ summary })).summary, summary);
+    assert.throws(
+      () => normalizeWorkGraphDelivery(delivery({ summary: `${summary}x` })),
+      hasCode("WORK_GRAPH_INVALID"),
+    );
+  }
+  for (const code of [...Array(32).keys(), 127]) {
+    if ([9, 10, 13].includes(code)) continue;
+    assert.throws(
+      () => normalizeWorkGraphDelivery(delivery({ summary: `Review${String.fromCharCode(code)}complete` })),
+      hasCode("WORK_GRAPH_INVALID"),
+    );
+  }
+  for (const summary of ["", " \r\n\t ", null, 42]) {
+    assert.throws(
+      () => normalizeWorkGraphDelivery(delivery({ summary })),
+      hasCode("WORK_GRAPH_INVALID"),
+    );
+  }
+});
+
+test("prose delivery formatting does not relax graph identifiers or other text fields", () => {
+  for (const control of ["\n", "\r", "\t"]) {
+    assert.throws(
+      () => normalizeWorkGraphDelivery(delivery({ deliverableId: `review${control}report` })),
+      hasCode("WORK_GRAPH_INVALID"),
+    );
+    assert.throws(
+      () => createWorkGraphSnapshot(draft([task("review", {
+        responsibility: responsibility(`PR${control}reviewer`),
+      })])),
+      hasCode("WORK_GRAPH_INVALID"),
+    );
+    assert.throws(
+      () => createWorkGraphSnapshot(draft([task("review", {
+        acceptanceContracts: [contract({ acceptanceCriteria: [
+          { criterionId: "review", description: `Review${control}complete` },
+        ] })],
+      })])),
+      hasCode("WORK_GRAPH_INVALID"),
+    );
+  }
+});
 
 test("creates a deterministic schema v1 snapshot without retaining caller data", () => {
   const input = draft([
@@ -1001,35 +1062,7 @@ test("enforces delivery revision, evidence, count, and serialized byte limits", 
   );
 });
 
-test("computes blocked, ready, and sibling-parallel leaf tasks", () => {
-  const snapshot = createWorkGraphSnapshot(
-    draft([
-      task("root", {
-        status: "in_progress",
-        acceptanceContracts: [
-          contract({ acceptanceCriteria: [], expectedDeliverables: [] }),
-        ],
-      }),
-      task("foundation", {
-        revision: 2,
-        parentTaskId: "root",
-        status: "completed",
-        deliveries: [delivery()],
-      }),
-      task("api", { parentTaskId: "root", dependsOn: ["foundation"] }),
-      task("ui", { parentTaskId: "root", dependsOn: ["foundation"] }),
-      task("release", { parentTaskId: "root", dependsOn: ["api", "ui"] }),
-    ]),
-  );
-
-  assert.deepEqual(getReadyWorkGraphTaskIds(snapshot), ["api", "ui"]);
-  assert.deepEqual(getParallelReadyWorkGraphTaskIds(snapshot), ["api", "ui"]);
-  assert.deepEqual(getBlockedWorkGraphTasks(snapshot), [
-    { taskId: "release", blockingTaskIds: ["api", "ui"] },
-  ]);
-});
-
-test("paused tasks remain active blockers but are never graph-ready", () => {
+test("paused tasks can resume and still block premature completion", () => {
   const groupingContract = contract({
     acceptanceCriteria: [],
     expectedDeliverables: [],
@@ -1050,19 +1083,6 @@ test("paused tasks remain active blockers but are never graph-ready", () => {
         dependsOn: ["paused-child"],
       }),
     ]),
-  );
-
-  assert.deepEqual(getReadyWorkGraphTaskIds(snapshot), ["ready-child"]);
-  assert.deepEqual(getParallelReadyWorkGraphTaskIds(snapshot), []);
-  assert.deepEqual(getBlockedWorkGraphTasks(snapshot), [
-    {
-      taskId: "dependent-child",
-      blockingTaskIds: ["paused-child"],
-    },
-  ]);
-  assert.deepEqual(
-    deriveParentTaskOutcome(snapshot, "root").activeTaskIds,
-    ["dependent-child", "paused-child", "ready-child"],
   );
 
   const resumed = createWorkGraphSnapshot(
@@ -1102,63 +1122,6 @@ test("paused tasks remain active blockers but are never graph-ready", () => {
   );
 });
 
-test("pending parents are blocked only until every direct child settles", () => {
-  const pendingChild = createWorkGraphSnapshot(
-    draft([
-      task("root"),
-      task("child", { parentTaskId: "root" }),
-    ]),
-  );
-  assert.deepEqual(getReadyWorkGraphTaskIds(pendingChild), ["child"]);
-  assert.deepEqual(getBlockedWorkGraphTasks(pendingChild), [
-    { taskId: "root", blockingTaskIds: ["child"] },
-  ]);
-
-  const completedChild = createWorkGraphSnapshot(
-    draft([
-      task("root"),
-      task("child", {
-        revision: 2,
-        parentTaskId: "root",
-        status: "completed",
-        deliveries: [delivery()],
-      }),
-    ]),
-  );
-  assert.deepEqual(getReadyWorkGraphTaskIds(completedChild), ["root"]);
-  assert.deepEqual(getBlockedWorkGraphTasks(completedChild), []);
-
-  const cancelledChild = createWorkGraphSnapshot(
-    draft([
-      task("root"),
-      task("peer"),
-      task("child", {
-        revision: 2,
-        parentTaskId: "root",
-        status: "cancelled",
-      }),
-    ]),
-  );
-  assert.deepEqual(getReadyWorkGraphTaskIds(cancelledChild), ["peer", "root"]);
-  assert.deepEqual(getParallelReadyWorkGraphTaskIds(cancelledChild), [
-    "peer",
-    "root",
-  ]);
-  assert.deepEqual(getBlockedWorkGraphTasks(cancelledChild), []);
-
-  const cancelledDependency = createWorkGraphSnapshot(
-    draft([
-      task("gate", { revision: 2, status: "cancelled" }),
-      task("dependent", { dependsOn: ["gate"] }),
-    ]),
-  );
-  assert.deepEqual(getReadyWorkGraphTaskIds(cancelledDependency), []);
-  assert.deepEqual(getParallelReadyWorkGraphTaskIds(cancelledDependency), []);
-  assert.deepEqual(getBlockedWorkGraphTasks(cancelledDependency), [
-    { taskId: "dependent", blockingTaskIds: ["gate"] },
-  ]);
-});
-
 test("superseded prerequisites are satisfied without waiving parent deliverables", () => {
   const groupingContract = contract({
     acceptanceCriteria: [],
@@ -1176,16 +1139,6 @@ test("superseded prerequisites are satisfied without waiving parent deliverables
       status: "superseded",
     }),
   ];
-  const snapshot = createWorkGraphSnapshot(draft(tasks));
-
-  assert.deepEqual(getReadyWorkGraphTaskIds(snapshot), ["root"]);
-  assert.deepEqual(getBlockedWorkGraphTasks(snapshot), []);
-  const outcome = deriveParentTaskOutcome(snapshot, "root");
-  assert.equal(outcome.outcome, "completed");
-  assert.deepEqual(outcome.completedTaskIds, []);
-  assert.deepEqual(outcome.supersededTaskIds, ["child"]);
-  assert.deepEqual(outcome.activeTaskIds, []);
-
   assert.throws(
     () =>
       createWorkGraphSnapshot(
@@ -1220,144 +1173,4 @@ test("superseded prerequisites are satisfied without waiving parent deliverables
       ]),
     )
   );
-});
-
-test("derives parent pending, partial, completed, failed, cancelled, and superseded outcomes", () => {
-  const parent = task("root", {
-    status: "in_progress",
-    acceptanceContracts: [
-      contract({ acceptanceCriteria: [], expectedDeliverables: [] }),
-    ],
-  });
-  const graph = (children) =>
-    createWorkGraphSnapshot(
-      draft([parent, ...children.map((entry) => ({ ...entry, parentTaskId: "root" }))]),
-    );
-  const boundOutcome = deriveParentTaskOutcome(graph([task("one")]), "root");
-  assert.equal(boundOutcome.graphRevision, 7);
-  assert.match(boundOutcome.graphContentDigest, /^[a-f0-9]{64}$/);
-
-  const pendingParent = { ...parent, status: "pending" };
-  assert.equal(
-    deriveParentTaskOutcome(
-      createWorkGraphSnapshot(
-        draft([pendingParent, { ...task("one"), parentTaskId: "root" }]),
-      ),
-      "root",
-    ).outcome,
-    "pending",
-  );
-  assert.equal(
-    deriveParentTaskOutcome(graph([task("one")]), "root").outcome,
-    "partial",
-  );
-  assert.equal(
-    deriveParentTaskOutcome(
-      graph([
-        task("one", { revision: 2, status: "completed", deliveries: [delivery()] }),
-        task("two"),
-      ]),
-      "root",
-    ).outcome,
-    "partial",
-  );
-  assert.equal(
-    deriveParentTaskOutcome(
-      graph([
-        task("one", { revision: 2, status: "completed", deliveries: [delivery()] }),
-        task("two", { revision: 2, status: "completed", deliveries: [delivery()] }),
-      ]),
-      "root",
-    ).outcome,
-    "completed",
-  );
-  assert.equal(
-    deriveParentTaskOutcome(
-      graph([
-        task("one", {
-          revision: 2,
-          status: "completed",
-          deliveries: [delivery()],
-        }),
-        task("replaced", { status: "cancelled" }),
-      ]),
-      "root",
-    ).outcome,
-    "completed",
-  );
-  const dependencyBlockedParent = createWorkGraphSnapshot(
-    draft([
-      task("gate"),
-      { ...parent, dependsOn: ["gate"] },
-      {
-        ...task("one", {
-          revision: 2,
-          status: "completed",
-          deliveries: [delivery()],
-        }),
-        parentTaskId: "root",
-      },
-    ]),
-  );
-  assert.equal(
-    deriveParentTaskOutcome(dependencyBlockedParent, "root").outcome,
-    "partial",
-  );
-  assert.equal(
-    deriveParentTaskOutcome(graph([task("one", { status: "failed" })]), "root")
-      .outcome,
-    "failed",
-  );
-  assert.equal(
-    deriveParentTaskOutcome(
-      graph([
-        task("one", { status: "cancelled" }),
-        task("two", { status: "cancelled" }),
-      ]),
-      "root",
-    ).outcome,
-    "cancelled",
-  );
-  const supersededParent = { ...parent, status: "superseded" };
-  assert.equal(
-    deriveParentTaskOutcome(
-      createWorkGraphSnapshot(
-        draft([
-          supersededParent,
-          {
-            ...task("one", { status: "superseded" }),
-            parentTaskId: "root",
-          },
-        ]),
-      ),
-      "root",
-    ).outcome,
-    "superseded",
-  );
-});
-
-test("parent outcome lookup rejects hostile task ids without coercion", () => {
-  const snapshot = createWorkGraphSnapshot(
-    draft([
-      task("root", {
-        acceptanceContracts: [
-          contract({ acceptanceCriteria: [], expectedDeliverables: [] }),
-        ],
-      }),
-      task("child", { parentTaskId: "root" }),
-    ]),
-  );
-  let coercions = 0;
-  const hostileTaskId = {
-    toString() {
-      coercions += 1;
-      return "root";
-    },
-  };
-
-  assert.throws(
-    () => deriveParentTaskOutcome(snapshot, hostileTaskId),
-    hasCode("WORK_GRAPH_INVALID"),
-  );
-  assert.equal(coercions, 0);
 });

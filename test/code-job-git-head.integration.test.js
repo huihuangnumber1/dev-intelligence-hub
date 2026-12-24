@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { execFile as execFileCallback, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { execFile as execFileCallback } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
+import { locateGit } from "../test-support/locate-git.js";
 
 import { GitObjectSnapshotter } from "../src/adapters/git-object-snapshotter.js";
 import {
@@ -25,7 +25,7 @@ import { LocalMemoryJournal } from "../src/services/local-memory-journal.js";
 const execFile = promisify(execFileCallback);
 const WORKSPACE_ID = "dashboard";
 const PROFILE_ID = "node-tests";
-const PROFILE = Object.freeze({ kind: "git-head-integration" });
+const PROFILE = Object.freeze({ kind: "node-test" });
 const PROFILE_DIGEST = digestValue(PROFILE);
 
 const exclusiveLease = Object.freeze({
@@ -33,23 +33,6 @@ const exclusiveLease = Object.freeze({
     return operation();
   },
 });
-
-function locateGit() {
-  const result = process.platform === "win32"
-    ? spawnSync("where.exe", ["git"], { encoding: "utf8", windowsHide: true })
-    : spawnSync("which", ["git"], { encoding: "utf8" });
-  if (result.status !== 0) return null;
-  const candidate = result.stdout.split(/\r?\n/u).find(Boolean);
-  if (!candidate || !path.isAbsolute(candidate)) return null;
-  if (process.platform !== "win32") return path.resolve(candidate);
-  const implementation = path.join(
-    path.dirname(path.dirname(candidate)),
-    "mingw64",
-    "bin",
-    "git.exe",
-  );
-  return existsSync(implementation) ? path.resolve(implementation) : null;
-}
 
 async function git(gitCommand, cwd, args) {
   return execFile(gitCommand, args, {

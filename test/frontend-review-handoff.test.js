@@ -4,6 +4,44 @@ import test from "node:test";
 import vm from "node:vm";
 import * as routing from "../public/review-handoff-routing.js";
 
+test("the author sees the actual problem even when QA owns the next review", () => {
+  for (const [nextAction, problem] of [["resolve_conflict", /冲突/], ["fix_ci", /失败的检查/]]) {
+    const status = routing.prLifecycleStatus({ relation: "authored", nextAction, assignees: ["qa"] });
+    assert.equal(status.stage, "self_fix");
+    assert.match(status.title, problem);
+    assert.match(status.nextStep, /原分支/);
+  }
+});
+
+test("a delegated repair shows the actual assignee and only recognizes approval of this commit", () => {
+  const item = { relation: "authored", nextAction: "wait_assignee", reviewRepairProgress: { status: "handoff" },
+    headRefOid: "new", reviewDecision: "APPROVED", assignees: ["reviewer"],
+    reviewDecisions: [{ state: "APPROVED", reviewedHeadRefOid: "old" }] };
+  assert.equal(routing.prLifecycleStatus(item).stage, "external_review");
+  assert.equal(routing.prLifecycleStatus(item).nextOwner, "reviewer");
+  item.reviewDecisions[0].reviewedHeadRefOid = "new";
+  item.assignees = ["qa"];
+  assert.equal(routing.prLifecycleStatus(item).stage, "testing");
+  assert.equal(routing.prLifecycleStatus(item).nextOwner, "qa");
+});
+
+test("a PR waiting on native UI shows the actual blocker before reviewer assignment", () => {
+  const reason = "修复已推送，Qt 窗口验证成功，仍缺本次修复的业务用例";
+  const status = routing.prLifecycleStatus({ relation: "authored", nextAction: "wait_ui_test", actionReasons: [reason] });
+  assert.equal(routing.prLifecycleStageLabel(status.stage), "UI 自测");
+  assert.equal(status.nextStep, reason);
+  assert.doesNotMatch(status.title, /Reviewer/);
+});
+
+test("missing cases do not look like a running Qt test or a reviewer assignment", () => {
+  const item = { relation: "authored", nextAction: "wait_ui_test", reviewRepairProgress: { ui: "needs_cases" } };
+  const status = routing.prLifecycleStatus(item);
+  assert.match(status.title, /待补充/);
+  assert.match(status.nextStep, /重新匹配新增用例/);
+  assert.match(status.nextStep, /任务工作台/);
+  assert.equal(routing.prLifecycleStatus({ ...item, reviewRepairProgress: { ui: "testing" } }).nextOwner, "桌面测试执行器");
+});
+
 const app = await readFile(new URL("../public/app.js", import.meta.url), "utf8");
 function appFunction(name) {
   const start = app.indexOf(`function ${name}(`);

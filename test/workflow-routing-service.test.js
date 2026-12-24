@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { createWorkflowRouter } from "../src/domain/workflow-router.js";
-import { ActionAdmissionGate } from "../src/lib/action-admission-gate.js";
+import { readyActionAdmissionGate, activateNextConfiguration } from "../test-support/action-admission.js";
 import { WorkflowRoutingService } from "../src/services/workflow-routing-service.js";
 import { MAX_WORKFLOW_STATE_BYTES } from "../src/services/workflow-routing-state.js";
 import { prettySerializedWorkflowBytes } from "../src/services/workflow-routing-values.js";
@@ -12,33 +12,6 @@ const MAX_PAGE_SIZE = 100;
 
 function clone(value) {
   return value === undefined ? undefined : structuredClone(value);
-}
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((settle) => {
-    resolve = settle;
-  });
-  return { promise, resolve };
-}
-
-function readyActionAdmissionGate() {
-  const gate = new ActionAdmissionGate();
-  gate.bindEffective({
-    version: 1,
-    configurationDigest: "1".repeat(64),
-  });
-  return gate;
-}
-
-function activateNextConfiguration(gate) {
-  return gate.cutover(({ commit }) => {
-    commit({
-      version: 2,
-      configurationDigest: "2".repeat(64),
-    });
-    return "activated-v2";
-  });
 }
 
 function canonical(value) {
@@ -103,6 +76,34 @@ class MemoryStore {
 
   replaceStored(name, value) {
     this.values.set(name, clone(value));
+  }
+}
+
+class ContentVersionMemoryStore extends MemoryStore {
+  constructor(entries = {}) {
+    super(entries);
+    this.versions = new Map();
+    this.valueReads = 0;
+  }
+
+  async readVersioned(name, fallback = null, { ifVersion } = {}) {
+    if (!this.versions.has(name)) this.versions.set(name, Object.freeze({}));
+    const version = this.versions.get(name);
+    if (ifVersion === version) return { changed: false, version };
+    this.valueReads += 1;
+    return { changed: true, version, value: await super.read(name, fallback) };
+  }
+
+  async write(name, value) {
+    await super.write(name, value);
+    const version = Object.freeze({});
+    this.versions.set(name, version);
+    return version;
+  }
+
+  replaceStored(name, value) {
+    super.replaceStored(name, value);
+    this.versions.set(name, Object.freeze({}));
   }
 }
 
@@ -302,10 +303,12 @@ async function createFixture({
   bundleByteBudget,
   actionAdmissionGate,
   issueActiveWindowDays,
+  scopeReentryReader,
 } = {}) {
   const service = new WorkflowRoutingService({
     store,
     router,
+    scopeReentryReader,
     clock: incrementingClock(),
     exclusiveLease,
     ...(issueActiveWindowDays === undefined
@@ -341,6 +344,135 @@ function assertPage(page) {
     true,
   );
 }
+
+test("versioned routing reads reuse validated state after committed writes", async () => {
+  const store = new ContentVersionMemoryStore();
+  const { service } = await createFixture({ store });
+  await configure(service);
+  const ingested = await service.ingest({ event: workflowEvent() });
+  const valueReads = store.valueReads;
+  const writes = store.writes.length;
+  store.read = async () => { throw new Error("unversioned read is forbidden"); };
+
+  const first = await service.readAssignmentBatch({ afterSequence: 0, limit: 100 });
+  const second = await service.readAssignmentBatch({ afterSequence: 1, limit: 100 });
+
+  assert.equal(first.items[0].assignment.assignmentId, ingested.assignments[0].assignmentId);
+  first.items[0].assignment.target.id = "mutated-projection";
+  assert.equal((await service.readAssignmentBatch({ afterSequence: 0, limit: 100 }))
+    .items[0].assignment.target.id, "pr-reviewer");
+  assert.equal(second.items.length, 0);
+  assert.equal(store.valueReads, valueReads);
+  assert.equal(store.writes.length, writes);
+});
+
+test("versioned routing reads observe another writer before reusing state", async () => {
+  const store = new ContentVersionMemoryStore();
+  const { service } = await createFixture({ store });
+  await configure(service);
+  const { service: writer } = await createFixture({ store });
+  const ingested = await writer.ingest({ event: workflowEvent() });
+  const valueReads = store.valueReads;
+
+  const batch = await service.readAssignmentBatch({ afterSequence: 0, limit: 100 });
+  await service.readAssignmentBatch({ afterSequence: 0, limit: 100 });
+
+  assert.equal(batch.items[0].assignment.assignmentId, ingested.assignments[0].assignmentId);
+  assert.equal(store.valueReads, valueReads + 1);
+});
+
+test("versioned routing reads keep rejecting changed invalid or conflicting content", async () => {
+  for (const [change, expectedCode] of [
+    [(state) => { state.events.push(clone(state.events[0])); state.revision += 1; },
+      "WORKFLOW_STATE_CORRUPTED"],
+    [(_state, older) => older, "WORKFLOW_STATE_REVISION_CONFLICT"],
+    [(state) => {
+      state.currentConfig.changedBy = "another-owner";
+      state.configHistory.at(-1).changedBy = "another-owner";
+    }, "WORKFLOW_STATE_REVISION_CONFLICT"],
+    [() => null, "WORKFLOW_STATE_CORRUPTED"],
+    [(state) => {
+      state.schemaVersion = 1;
+      delete state.assignmentFeed;
+      delete state.assignmentHighWatermark;
+      delete state.assignmentOldestAvailableSequence;
+    }, "WORKFLOW_STATE_REVISION_CONFLICT"],
+  ]) {
+    const store = new ContentVersionMemoryStore();
+    const { service } = await createFixture({ store });
+    await configure(service);
+    const older = store.stored(STATE_KEY);
+    await service.ingest({ event: workflowEvent() });
+    const original = store.stored(STATE_KEY);
+    const changed = clone(original);
+    const replacement = change(changed, older);
+    store.replaceStored(STATE_KEY, replacement === undefined ? changed : replacement);
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await assert.rejects(service.readAssignmentBatch({ afterSequence: 0, limit: 100 }),
+        (error) => error.code === expectedCode);
+    }
+    const readsAfterFailure = store.valueReads;
+    store.replaceStored(STATE_KEY, original);
+    assert.equal((await service.readAssignmentBatch({ afterSequence: 0, limit: 100 })).items.length, 1);
+    assert.equal(store.valueReads, readsAfterFailure + 1);
+  }
+});
+
+test("versioned routing reads fail closed on malformed or unknown content versions", async () => {
+  const malformedResults = [
+    { changed: false, version: Object.freeze({}) },
+    { changed: false, version: undefined },
+    { changed: true, version: "unknown", value: null },
+    { changed: true, version: {}, value: null },
+    { changed: true, version: Object.freeze({ unexpected: true }), value: null },
+    { changed: true, version: Object.freeze(new Date()), value: null },
+    { changed: true, version: Object.freeze({}) },
+  ];
+  for (const result of malformedResults) {
+    const store = new ContentVersionMemoryStore();
+    const { service } = await createFixture({ store });
+    await configure(service);
+    const writes = store.writes.length;
+    store.readVersioned = async () => result;
+    await assert.rejects(service.readAssignmentBatch({ afterSequence: 0, limit: 100 }),
+      /StateStore versioned read result is invalid/);
+    assert.equal(store.writes.length, writes);
+  }
+});
+
+test("versioned routing migration records the committed upgrade content version", async () => {
+  const { service: original, store: originalStore } = await createFixture();
+  await configure(original);
+  await original.ingest({ event: workflowEvent() });
+  const legacy = originalStore.stored(STATE_KEY);
+  legacy.schemaVersion = 1;
+  delete legacy.assignmentFeed;
+  delete legacy.assignmentHighWatermark;
+  delete legacy.assignmentOldestAvailableSequence;
+  const store = new ContentVersionMemoryStore({ [STATE_KEY]: legacy });
+  const { service } = await createFixture({ store });
+  const valueReads = store.valueReads;
+
+  assert.equal((await service.readAssignmentBatch({ afterSequence: 0, limit: 100 })).items.length, 1);
+  assert.equal(store.valueReads, valueReads);
+  assert.equal(store.stored(STATE_KEY).schemaVersion, 2);
+});
+
+test("versioned routing writes without a trustworthy version force a full reread", async () => {
+  for (const writtenVersion of [undefined, "unknown", {}, Object.freeze({ invalid: true })]) {
+    const store = new ContentVersionMemoryStore();
+    const write = store.write.bind(store);
+    store.write = async (...args) => { await write(...args); return writtenVersion; };
+    const { service } = await createFixture({ store });
+    await configure(service);
+    const valueReads = store.valueReads;
+
+    await service.readAssignmentBatch({ afterSequence: 0, limit: 100 });
+
+    assert.equal(store.valueReads, valueReads + 1);
+  }
+});
 
 test("an explicit invalid workflow admission gate never degrades to direct mode", async () => {
   await assert.rejects(
@@ -412,6 +544,29 @@ test("configuration replacements are versioned, content-addressed, and whole rat
     (error) => error.code === "WORKFLOW_CONFIG_VERSION_CONFLICT",
   );
   assert.equal(store.writes.length, 2);
+});
+
+test("a new route picks up previously unmatched PRs once from fresh facts, excluding Issues and drafts", async () => {
+  const options = { scopeReentryReader: { read: async () => [] }, router: createWorkflowRouter() };
+  const { service, store } = await createFixture(options);
+  await configure(service, issueOnlyConfig());
+  const incoming = { relation: "review_requested", state: "open", isDraft: false };
+  const refresh = (runtime, minute, complete = true) => {
+    const snapshot = workflowSnapshot({ refreshedAt: `2026-08-02T01:0${minute}:00.000Z`,
+      items: [pullRequest(42, incoming), pullRequest(43, { ...incoming, isDraft: true }), issue(44),
+        pullRequest(45, { ...incoming, relation: "authored", actionState: "action_now", nextAction: "address_review" })] });
+    snapshot.sourceStatus.githubPullRequests.complete = complete;
+    return runtime.ingestSnapshot({ snapshot });
+  };
+  assert.equal((await refresh(service, 0)).assignments.length, 0);
+  await service.replaceConfig({ definition: workflowConfig(), expectedVersion: 1, changedBy: "owner" });
+  const { service: restarted } = await createFixture({ ...options, store });
+  assert.equal((await refresh(restarted, 1, false)).assignments.length, 0);
+  assert.deepEqual((await refresh(restarted, 2)).assignments.map(row => row.subject.number), [42, 45]);
+  assert.equal((await refresh(restarted, 2)).assignments.length, 0);
+  assert.equal((await refresh(restarted, 3)).assignments.length, 0);
+  await restarted.replaceConfig({ definition: workflowConfig({ maxHops: 7 }), expectedVersion: 2, changedBy: "owner" });
+  assert.equal((await refresh(restarted, 4)).assignments.length, 0);
 });
 
 test("trusted PR scope lifecycle assignments survive disabled ordinary routing", async () => {
@@ -600,8 +755,8 @@ test("configuration-first admission creates no event or snapshot assignments", a
 });
 
 test("ingest-first admission releases cutover before old-config routing settles", async () => {
-  const routeEntered = deferred();
-  const releaseRoute = deferred();
+  const routeEntered = Promise.withResolvers();
+  const releaseRoute = Promise.withResolvers();
   const gate = readyActionAdmissionGate();
   const router = new StubRouter(async (input) => {
     routeEntered.resolve();
@@ -645,8 +800,8 @@ test("ingest-first admission releases cutover before old-config routing settles"
 });
 
 test("snapshot-first admission preserves one atomic old-config batch", async () => {
-  const routeEntered = deferred();
-  const releaseRoute = deferred();
+  const routeEntered = Promise.withResolvers();
+  const releaseRoute = Promise.withResolvers();
   const gate = readyActionAdmissionGate();
   const router = new StubRouter(async (input) => {
     routeEntered.resolve();
@@ -1010,12 +1165,17 @@ test("configured Issue window survives persistence and recovery without duplicat
   await recovered.recover();
   const repeated = await recovered.ingestSnapshot({
     snapshot: workflowSnapshot({
-      refreshedAt: "2026-09-01T01:00:00.000Z",
+      refreshedAt: "2026-09-15T01:00:00.000Z",
       items: [activeIssue],
     }),
   });
 
   assert.deepEqual(repeated.events, []);
+  const afterWindow = await createFixture({ store, issueActiveWindowDays: 30 });
+  const removed = await afterWindow.service.ingestSnapshot({
+    snapshot: workflowSnapshot({ refreshedAt: "2026-09-16T01:00:00.000Z", items: [] }),
+  });
+  assert.deepEqual(removed.events.map(event => event.eventType), ["issue.left_scope"]);
 });
 
 test("a failed snapshot write preserves the old checkpoint for exact retry", async () => {

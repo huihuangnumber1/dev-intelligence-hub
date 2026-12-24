@@ -189,14 +189,6 @@ function sealedState(revision, records) {
   return { ...content, contentDigest: digest(content) };
 }
 
-function deferred() {
-  let resolve;
-  const promise = new Promise((settle) => {
-    resolve = settle;
-  });
-  return { promise, resolve };
-}
-
 test("fresh observations are idempotent and survive a service restart", async () => {
   const store = new MemoryStore();
   const fixture = executionFixture();
@@ -227,7 +219,22 @@ test("fresh observations are idempotent and survive a service restart", async ()
   assert.deepEqual(await restarted.observe(fixture.input), facts);
 });
 
-test("task context includes exact-Head review material within its byte budget", async () => {
+test("coordination status reuses bound observed facts without loading any review patch", async () => {
+  const fixture = executionFixture(), facts = factsFixture(fixture);
+  let observations = 0;
+  const engineer = service({ store: new MemoryStore(), load: async () => { observations++; return facts; },
+    loadReview: async () => assert.fail("status must never load patch or file previews") });
+  const first = await engineer.statusContext(fixture.input);
+  assert.deepEqual(first, projectPullRequestReadFactsContext(facts));
+  assert.equal(Object.hasOwn(first, "reviewMaterial"), false);
+  assert.deepEqual(await engineer.statusContext(fixture.input), first);
+  assert.equal(observations, 1, "fresh employee facts are reused");
+});
+
+for (const [kind, patch] of [
+  ["plain", "x".repeat(120 * 1024)],
+  ["escaped-source", '+ QStringLiteral("中文🙂\\\\path");\n'.repeat(12_000)],
+]) test(`task context includes exact-Head review material within its byte budget (${kind})`, async () => {
   const store = new MemoryStore();
   const fixture = executionFixture();
   const facts = factsFixture(fixture);
@@ -246,7 +253,7 @@ test("task context includes exact-Head review material within its byte budget", 
           { path: "src/codec.cpp", additions: 10, deletions: 3 },
           { path: "test/codec.test.cpp", additions: 2, deletions: 0 },
         ],
-        patch: "x".repeat(120 * 1024),
+        patch,
         patchTruncated: false,
       };
     },
@@ -263,7 +270,9 @@ test("task context includes exact-Head review material within its byte budget", 
   );
   assert.equal(context.reviewMaterial.changedFiles, 2);
   assert.equal(context.reviewMaterial.patchTruncated, true);
-  assert.equal(context.reviewMaterial.patch.length < 120 * 1024, true);
+  assert.equal(context.reviewMaterial.patch.length < patch.length, true);
+  assert.equal(patch.startsWith(context.reviewMaterial.patch), true);
+  assert.equal(context.reviewMaterial.patch.isWellFormed(), true);
   assert.equal(
     Buffer.byteLength(JSON.stringify(context), "utf8") <= 96 * 1024,
     true,
@@ -319,8 +328,8 @@ test("same-identity refreshes coalesce and distinct identities serialize writes"
   const firstFixture = executionFixture({ scopeId: "scope:first" });
   const secondFixture = executionFixture({ scopeId: "scope:second" });
   const thirdFixture = executionFixture({ scopeId: "scope:third" });
-  const firstGate = deferred();
-  const bothLoaded = deferred();
+  const firstGate = Promise.withResolvers();
+  const bothLoaded = Promise.withResolvers();
   let loadCalls = 0;
   let distinctLoadCalls = 0;
   const engineer = service({
@@ -363,7 +372,7 @@ test("services with separate stores and queues preserve concurrent durable updat
   const exclusiveLease = new ExclusiveLease();
   const firstFixture = executionFixture({ scopeId: "scope:first-instance" });
   const secondFixture = executionFixture({ scopeId: "scope:second-instance" });
-  const bothLoaded = deferred();
+  const bothLoaded = Promise.withResolvers();
   let loadCalls = 0;
   const load = async (input) => {
     loadCalls += 1;
@@ -665,4 +674,21 @@ test("constructor and recovery reject accessor or proxy boundaries without execu
     (error) => error.code === "PR_FACT_STATE_CORRUPTED",
   );
   assert.equal(getterCalls, 0);
+});
+
+
+test("review reading can force fresh facts while concurrent refreshes share one read", async () => {
+  const fixture = executionFixture(); const store = new MemoryStore();
+  let calls = 0; const gate = Promise.withResolvers();
+  const old = factsFixture(fixture); const current = factsFixture(fixture, { observedAt: NOW });
+  const engineer = service({ store, load: async () => { calls++; if (calls > 1) await gate.promise; return calls === 1 ? old : current; } });
+  assert.deepEqual(await engineer.observe(fixture.input), old);
+  assert.deepEqual(await engineer.observe(fixture.input), old);
+  assert.equal(calls, 1);
+  const first = engineer.refresh(fixture.input); const second = engineer.refresh(fixture.input);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 2);
+  gate.resolve();
+  assert.deepEqual(await first, current); assert.deepEqual(await second, current);
+  assert.deepEqual(await engineer.get(fixture.input), current);
 });

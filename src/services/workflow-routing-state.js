@@ -526,12 +526,14 @@ function normalizeWorkflowPersistedStateInternal(
         ? null
         : cloneWorkflowValue(projectWorkflowSnapshot(value.checkpoint, {
           issueActiveWindowDays,
+          retainedIssues: value.checkpoint,
         })),
     lastSnapshot:
       value.lastSnapshot === null
         ? null
         : cloneWorkflowValue(projectWorkflowSnapshot(value.lastSnapshot, {
           issueActiveWindowDays,
+          retainedIssues: value.lastSnapshot,
         })),
   };
   if (

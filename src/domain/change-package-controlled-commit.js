@@ -172,10 +172,6 @@ function normalizeRequestDocument(value) {
   });
 }
 
-function receiptCore(value) {
-  return Object.fromEntries(RECEIPT_CORE_KEYS.map((key) => [key, value[key]]));
-}
-
 function normalizeReceiptDocument(value) {
   const fields = exact(value, RECEIPT_KEYS, "controlled commit delivery receipt");
   if (

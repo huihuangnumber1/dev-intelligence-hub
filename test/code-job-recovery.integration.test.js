@@ -21,7 +21,7 @@ import { LocalMemoryJournal } from "../src/services/local-memory-journal.js";
 
 const WORKSPACE_ID = "dashboard";
 const PROFILE_ID = "node-tests";
-const PROFILE_DEFINITION = Object.freeze({ kind: "integration-test" });
+const PROFILE_DEFINITION = Object.freeze({ kind: "node-test" });
 const PROFILE_DIGEST = digestValue(PROFILE_DEFINITION);
 const SOURCE_CONTENT = "export const value = 1;\n";
 const UNCERTAIN_CONTENT = "export const value = 2;\n";

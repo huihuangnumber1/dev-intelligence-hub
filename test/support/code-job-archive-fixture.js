@@ -72,7 +72,7 @@ function approval() {
   };
 }
 
-function memoryAcknowledgement(event) {
+export function memoryAcknowledgement(event, overrides = {}) {
   const record = normalizeMemoryRecord(memoryRecordForCodeJobEvent(event));
   return {
     sequence: event.sequence,
@@ -82,7 +82,16 @@ function memoryAcknowledgement(event) {
     sourceRecordDigest: event.sourceRecordDigest,
     memoryRecordId: record.recordId,
     memoryRecordDigest: record.contentDigest,
+    ...overrides,
   };
+}
+
+export async function projectMemory(jobs) {
+  const batch = await jobs.readMemoryProjectionBatch();
+  if (!batch.items.length) throw new Error("Expected a memory event");
+  for (const event of batch.items) {
+    await jobs.acknowledgeMemoryProjection(memoryAcknowledgement(event));
+  }
 }
 
 function changePackageForEvent(event) {
@@ -170,10 +179,7 @@ export async function createCodeJobArchiveFixture() {
     result: { summary: "Archive fixture ready", manifest: detail },
     changePackageDelivery: true,
   });
-  const memoryEvents = await jobs.readMemoryProjectionBatch({ limit: 100 });
-  for (const event of memoryEvents.items) {
-    await jobs.acknowledgeMemoryProjection(memoryAcknowledgement(event));
-  }
+  await projectMemory(jobs);
   const [delivery] = (
     await jobs.readChangePackageDeliveryBatch({ limit: 10 })
   ).items;

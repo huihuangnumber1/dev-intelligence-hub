@@ -131,6 +131,7 @@ export async function createMemoryRuntime({
         "appendGraphEvents",
         "appendProjectionRecords",
         "appendAuthorityProjection",
+        "appendCoherentAuthoritySnapshot",
         "adoptGraphCheckpoint",
       ]),
       search: Object.freeze({

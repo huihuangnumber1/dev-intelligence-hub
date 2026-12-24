@@ -21,14 +21,6 @@ function response(value, ok = true, status = 200) {
   };
 }
 
-function deferred() {
-  let resolve;
-  const promise = new Promise((settle) => {
-    resolve = settle;
-  });
-  return { promise, resolve };
-}
-
 function graphSnapshot({ revision = 7, title = "总任务" } = {}) {
   const emptyContract = {
     revision: 1,
@@ -353,7 +345,7 @@ test("a failed graph refresh keeps the last complete snapshot visibly marked", a
 });
 
 test("an older graph response cannot replace a newer complete snapshot", async () => {
-  const firstGraph = deferred();
+  const firstGraph = Promise.withResolvers();
   let graphRequest = 0;
   const view = createWorkView({
     fetchImpl: readFetch(() => {

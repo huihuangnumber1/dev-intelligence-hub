@@ -14,6 +14,8 @@ export const CODE_BRAIN_ACTION_TYPES = Object.freeze([
   "read_text",
   "search_text",
   "write_text",
+  "delete_file",
+  "keep_file",
   "run_profile",
   "complete",
 ]);
@@ -78,6 +80,8 @@ export const CODE_ACTION_DECISION_JSON_SCHEMA = Object.freeze({
           path: pathSchema,
           query: stringSchema(4_096),
         }),
+        actionSchema("delete_file", { path: stringSchema(1_024) }),
+        actionSchema("keep_file", { path: stringSchema(1_024) }),
         actionSchema("write_text", {
           path: stringSchema(1_024),
           content: stringSchema(96 * 1_024, {
@@ -209,7 +213,7 @@ function normalizeAction(value) {
       "Structured code action is invalid",
     );
   }
-  if (type === "list_files" || type === "read_text") {
+  if (type === "list_files" || type === "read_text" || type === "delete_file" || type === "keep_file") {
     exactObject(value, ["type", "path"]);
     return {
       type,
@@ -241,9 +245,13 @@ function normalizeAction(value) {
   exactObject(value, ["type", "outcome", "evidence"]);
   return {
     type,
-    outcome: boundedText(value.outcome, 4_096),
-    evidence: evidence(value.evidence),
+    ...normalizeCodeCompletionReport({ outcome: value.outcome, evidence: value.evidence }),
   };
+}
+
+export function normalizeCodeCompletionReport(value) {
+  exactObject(value, ["outcome", "evidence"]);
+  return { outcome: boundedText(value.outcome, 4_096), evidence: evidence(value.evidence) };
 }
 
 export function normalizeStructuredCodeActionDecision(value) {

@@ -16,6 +16,9 @@ import {
   boundedLedgerString,
   workLedgerError,
 } from "./work-ledger-values.js";
+import { isParentCoordinationReturn } from './work-ledger-graph-responsibility.js';
+import { isIndependentReviewProgress } from "../domain/brain-failure-recovery.js";
+import { normalizeIssueDelivery } from "../domain/issue-delivery.js";
 import {
   assertWorkLedgerGraphClaimable,
   assertWorkLedgerGraphCompletable,
@@ -25,6 +28,7 @@ import {
   LEGACY_PR_SOURCE_CUTOVER_REASON,
   LEGACY_PR_SOURCE_QUARANTINE_KIND,
   pullRequestHeadAdmission,
+  sealLegacyPullRequestDecisionBudget,
 } from "./work-ledger-pr-source.js";
 
 const MIN_LEASE_MS = 1_000;
@@ -134,11 +138,15 @@ export function planWorkItemClaim({ state, input, clock, newLeaseId }) {
       409,
     );
   }
+  if (isParentCoordinationReturn(item)) {
+    throw workLedgerError('WORK_LEDGER_GRAPH_BLOCKED', '专职子任务已交回父任务编排，当前不可独立领取', 409);
+  }
   assertWorkLedgerGraphClaimable(state, itemId);
   const leaseId = newLeaseId();
   const leaseUntil = new Date(Date.parse(now) + duration).toISOString();
   const itemResult = {
     ...item,
+    source: sealLegacyPullRequestDecisionBudget(item, state.timeline),
     status: "working",
     revision: item.revision + 1,
     ownerId,
@@ -204,12 +212,16 @@ export function planWorkItemTransition({ state, input, clock }) {
   assertItemRevision(item, input.expectedRevision);
   const now = clock();
   assertWorkLease(item, input.leaseId, now);
-  assertGeneralTransition(item.status, input.toStatus);
+  const checkpoint = item.status === "working" && input.toStatus === "queued" &&
+    item.ownerId === actorId && reason === "review_progress" &&
+    isIndependentReviewProgress(item.currentTarget.id, context.code);
+  if (!checkpoint) assertGeneralTransition(item.status, input.toStatus);
   const itemResult = moveWorkItem(item, {
     status: input.toStatus,
     now,
     reason,
   });
+  if (checkpoint) itemResult.attempt = Math.max(0, item.attempt - 1);
   return {
     patch: {
       items: replaceWorkLedgerRecord(state.items, "itemId", itemResult),
@@ -332,6 +344,7 @@ export function planWorkItemCompletion({ state, input, clock }) {
   const now = clock();
   assertWorkLease(item, input.leaseId, now);
   assertCompleteTransition(item.status);
+  if (item.issueDelivery) throw workLedgerError("ISSUE_QA_REQUIRED", "当前版本尚未通过 QA", 409);
   assertWorkLedgerGraphCompletable(state, itemId);
   const itemResult = moveWorkItem(item, {
     status: "completed",
@@ -352,5 +365,43 @@ export function planWorkItemCompletion({ state, input, clock }) {
       },
     ],
     result: itemResult,
+  };
+}
+
+// A private host command, never a model intent or a browser write API.
+export function planIssueDelivery({ state, input, clock }) {
+  const item = requireWorkLedgerItem(state, input.itemId);
+  assertItemRevision(item, input.expectedRevision);
+  assertNoActiveIntent(item);
+  const prior = item.issueDelivery;
+  const next = normalizeIssueDelivery(input.delivery);
+  const allowed = { self_review: ["repair", "publish"], publish: ["review", "repair"],
+    review: ["repair", "qa"], qa: ["repair", "review", "qa", "done"] };
+  const waitingUi = ["self_review", "publish"].includes(prior?.stage) && next.stage === prior.stage &&
+    next.feedback === "awaiting_ui" && next.baseline.sourceOid === prior.baseline.sourceOid && next.headOid === prior.headOid;
+  if (item.status !== "waiting_external" || item.currentTarget.id !== "developer" ||
+      (!waitingUi && !allowed[prior?.stage]?.includes(next.stage)) || prior.jobId !== next.jobId || prior.repository !== next.repository ||
+      prior.branch !== next.branch || prior.baseline.requirements !== next.baseline.requirements ||
+      prior.baseline.baseOid !== next.baseline.baseOid || prior.baseline.policyDigest !== next.baseline.policyDigest ||
+      (prior.stage !== "self_review" && prior.baseline.sourceOid !== next.baseline.sourceOid) ||
+      (prior.number !== null && prior.number !== next.number) || (prior.stage !== "publish" && prior.headOid !== next.headOid) ||
+      (next.stage === "done" && prior.approvalId !== next.approvalId)) {
+    throw workLedgerError("ISSUE_DELIVERY_STALE", "Issue 交付版本已变化", 409);
+  }
+  if (next.stage === "done") assertWorkLedgerGraphCompletable(state, item.itemId);
+  const now = clock();
+  const status = next.stage === "done" ? "completed" : next.stage === "repair" ? "queued" : "waiting_external";
+  const reason = waitingUi ? "issue_ui_test"
+    : next.stage === "publish" && next.feedback === "awaiting_owner" ? "issue_publication_approval"
+    : next.stage === "qa" && next.feedback ? "issue_qa_incomplete" : `issue_${next.stage}`;
+  const updated = moveWorkItem(item, { status, now, reason });
+  updated.issueDelivery = next;
+  updated.attempt = 0;
+  return {
+    patch: { items: replaceWorkLedgerRecord(state.items, "itemId", updated) },
+    timelineEvents: [{ itemId: item.itemId, type: "issue_delivery", at: now, actorId: "issue-delivery",
+      details: { stage: next.stage, jobId: next.jobId, number: next.number, headOid: next.headOid,
+        sourceOid: next.baseline.sourceOid, approvalId: next.approvalId, feedback: next.feedback } }],
+    result: updated,
   };
 }
